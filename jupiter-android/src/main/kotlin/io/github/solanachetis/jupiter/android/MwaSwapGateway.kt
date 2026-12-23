@@ -82,7 +82,7 @@ class RealMwaSwapGateway(
             }
             when (result) {
                 is TransactionResult.Success -> {
-                    val signed = result.successPayload?.signedPayloads?.firstOrNull()
+                    val signed = result.payload.signedPayloads.firstOrNull()
                         ?: return MwaSignResult.Failed("Wallet returned no signed transaction payload")
                     MwaSignResult.Signed(signed)
                 }
@@ -119,7 +119,7 @@ class RealMwaSwapGateway(
             }
             when (result) {
                 is TransactionResult.Success -> {
-                    val sigBytes = result.successPayload?.signatures?.firstOrNull()
+                    val sigBytes = result.payload.signatures.firstOrNull()
                         ?: return MwaSendResult.Failed("Wallet returned no transaction signature")
                     MwaSendResult.Sent(JupiterValidation.encodeBase58(sigBytes))
                 }

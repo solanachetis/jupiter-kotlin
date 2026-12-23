@@ -31,7 +31,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-core:v0.1.0")
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-core:v0.1.1")
 }
 ```
 
@@ -39,7 +39,7 @@ dependencies {
 
 ```kotlin
 dependencies {
-    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-android:v0.1.0")
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-android:v0.1.1")
 }
 ```
 
