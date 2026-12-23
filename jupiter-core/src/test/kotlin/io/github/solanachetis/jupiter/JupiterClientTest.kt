@@ -45,7 +45,7 @@ class JupiterClientTest {
             onGet = { url, headers ->
                 capturedHeaders = headers
                 when {
-                    url.contains("/ultra/v1/order") -> HttpResult(200, LIVE_ULTRA_ORDER_JSON)
+                    url.contains("/swap/v2/order") -> HttpResult(200, LIVE_ULTRA_ORDER_JSON)
                     url.contains("/ultra/v1/shield") -> HttpResult(200, LIVE_SHIELD_JSON)
                     url.contains("/ultra/v1/holdings/") -> HttpResult(200, """{"amount":"500000000","uiAmount":0.5,"uiAmountString":"0.5","tokens":{}}""")
                     url.contains("/price/v3") -> HttpResult(200, LIVE_PRICE_V3_JSON)
@@ -171,6 +171,69 @@ class JupiterClientTest {
         val client = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
         val request = orderRequest.copy(taker = "Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP")
         assertTrue(runCatching { client.getUltraOrder(request) }.exceptionOrNull() is JupiterApiException)
+    }
+
+    @Test
+    fun `rejects a transaction that does not say which taker it is for`() = runTest {
+        val request = orderRequest.copy(taker = "Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP")
+        fun client(json: String) = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
+        val unnamed = LIVE_ULTRA_ORDER_JSON.replace("\"transaction\":null", "\"transaction\":\"AQID\"")
+        assertNotEquals(LIVE_ULTRA_ORDER_JSON, unnamed)
+        assertTrue(runCatching { client(unnamed).getUltraOrder(request) }.exceptionOrNull() is JupiterApiException)
+        // A price without a transaction is harmless.
+        assertFalse(client(LIVE_ULTRA_ORDER_JSON).getUltraOrder(request).hasSignableTransaction)
+    }
+
+    @Test
+    fun `HTTP errors keep Jupiter's code and signature`() = runTest {
+        suspend fun error(body: String) = runCatching {
+            JupiterClient.keyless(fakeTransport(onPost = { _, _, _ -> HttpResult(500, body) }))
+                .executeUltraOrder(UltraExecuteRequest("AQID", "req"))
+        }.exceptionOrNull() as JupiterApiException
+
+        val known = error("""{"code":-1001,"signature":"sig","error":"unknown"}""")
+        assertEquals(-1001, known.errorCode)
+        assertEquals("sig", known.signature)
+        for (body in listOf("", "<html>", "[]", """{"error":{"nested":1},"code":"x","signature":""}""")) {
+            assertNull(error(body).errorCode)
+            assertNull(error(body).signature)
+        }
+    }
+
+    @Test
+    fun `managed swaps use Swap v2, Shield and Holdings stay on v1`() = runTest {
+        val urls = mutableListOf<String>()
+        val client = JupiterClient.keyless(
+            fakeTransport(
+                onGet = { url, _ ->
+                    urls += url.substringBefore('?')
+                    HttpResult(200, if ("order" in url) LIVE_ULTRA_ORDER_JSON else if ("shield" in url) LIVE_SHIELD_JSON else "{}")
+                },
+                onPost = { url, _, _ -> urls += url; HttpResult(200, """{"status":"Success","signature":"s"}""") }
+            )
+        )
+        client.getUltraOrder(orderRequest)
+        client.executeUltraOrder(UltraExecuteRequest("AQID", "req"))
+        client.getShield(listOf(JupiterConstants.SOL_MINT))
+        client.getHoldings(JupiterConstants.JUP_MINT)
+        val api = "https://api.jup.ag"
+        assertEquals(
+            listOf(
+                "$api/swap/v2/order", "$api/swap/v2/execute",
+                "$api/ultra/v1/shield", "$api/ultra/v1/holdings/${JupiterConstants.JUP_MINT}"
+            ),
+            urls
+        )
+    }
+
+    @Test
+    fun `only the freeze authority of USDC and USDT is an expected warning`() {
+        val freeze = ShieldWarning("HAS_FREEZE_AUTHORITY", "can freeze", "warning")
+        assertTrue(freeze.isExpectedFor(JupiterConstants.USDC_MINT))
+        assertTrue(freeze.isExpectedFor(JupiterConstants.USDT_MINT))
+        assertFalse(freeze.isExpectedFor(JupiterConstants.JUP_MINT))
+        assertFalse(freeze.copy(severity = "critical").isExpectedFor(JupiterConstants.USDC_MINT))
+        assertFalse(freeze.copy(type = "NOT_VERIFIED").isExpectedFor(JupiterConstants.USDC_MINT))
     }
 
     @Test

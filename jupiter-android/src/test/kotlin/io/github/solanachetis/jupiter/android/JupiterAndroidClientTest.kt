@@ -27,20 +27,20 @@ class JupiterAndroidClientTest {
 
     private fun fakeTransport(
         shieldJson: String = """{"warnings":{"${JupiterConstants.SOL_MINT}":[],"${JupiterConstants.USDC_MINT}":[]}}""",
-        orderJson: String = """{"requestId":"req-123","inputMint":"${JupiterConstants.SOL_MINT}","outputMint":"${JupiterConstants.USDC_MINT}","inAmount":"100000000","outAmount":"5854399","transaction":"$sampleTxB64"}""",
+        orderJson: String = """{"requestId":"req-123","inputMint":"${JupiterConstants.SOL_MINT}","outputMint":"${JupiterConstants.USDC_MINT}","inAmount":"100000000","outAmount":"5854399","taker":"$taker","transaction":"$sampleTxB64"}""",
         executeJson: String = """{"status":"Success","signature":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d","inputAmountResult":"100000000","outputAmountResult":"5854399"}""",
         quoteJson: String = """{"inputMint":"${JupiterConstants.SOL_MINT}","outputMint":"${JupiterConstants.USDC_MINT}","inAmount":"100000000","outAmount":"5854615","otherAmountThreshold":"5825342","swapMode":"ExactIn","slippageBps":50,"priceImpactPct":"0"}""",
         swapJson: String = """{"swapTransaction":"$sampleTxB64","lastValidBlockHeight":485062000}"""
     ): JupiterHttpTransport = object : JupiterHttpTransport {
         override suspend fun get(url: String, headers: Map<String, String>): HttpResult = when {
             url.contains("/ultra/v1/shield") -> HttpResult(200, shieldJson)
-            url.contains("/ultra/v1/order") -> HttpResult(200, orderJson)
+            url.contains("/swap/v2/order") -> HttpResult(200, orderJson)
             url.contains("/swap/v1/quote") -> HttpResult(200, quoteJson)
             else -> HttpResult(404, "{}")
         }
 
         override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult = when {
-            url.contains("/ultra/v1/execute") -> HttpResult(200, executeJson)
+            url.contains("/swap/v2/execute") -> HttpResult(200, executeJson)
             url.contains("/swap/v1/swap") -> HttpResult(200, swapJson)
             else -> HttpResult(404, "{}")
         }
@@ -202,7 +202,7 @@ class JupiterAndroidClientTest {
         val base = fakeTransport()
         return object : JupiterHttpTransport by base {
             override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult {
-                if (!url.contains("/ultra/v1/execute")) return base.postJson(url, body, headers)
+                if (!url.contains("/swap/v2/execute")) return base.postJson(url, body, headers)
                 bodies += body
                 return execute(bodies.size)
             }
@@ -261,6 +261,92 @@ class JupiterAndroidClientTest {
             assertTrue(client.swapViaUltraInternal(sender = null, request = ultraRequest) is JupiterSwapOutcome.Failure)
             assertEquals(1, bodies.size)
         }
+    }
+
+    private fun failed(code: Int?) = HttpResult(200, """{"status":"Failed","signature":"sig","code":$code}""")
+
+    /** Outcome of an Ultra swap whose `/execute` gets these answers, the last one repeated forever. */
+    private suspend fun ultraOutcome(vararg answers: () -> HttpResult): JupiterSwapOutcome =
+        JupiterAndroidClient(
+            JupiterClient.keyless(executeTransport(mutableListOf()) { answers[minOf(it, answers.size) - 1]() }),
+            FakeMwaSwapGateway()
+        ).swapViaUltraInternal(sender = null, request = ultraRequest)
+
+    private val refusals = listOf(-1, -2, -3, -1002, -1003, -1004, -1005, -2002, -2003, -2004)
+    private val inconclusive = listOf(-1000, -1001, -2000, -2001, -9999, 0, null)
+
+    @Test
+    fun `after a lost answer, no refusal is reported as a failure`() = runTest {
+        for (code in refusals + inconclusive) {
+            for (repeated in listOf(failed(code), HttpResult(400, """{"code":$code,"error":"x"}"""), HttpResult(400, "{}"))) {
+                for (lost in listOf(JupiterApiException("dropped"), IOException("dropped"))) {
+                    val outcome = ultraOutcome({ throw lost }, { repeated })
+                    assertTrue(outcome is JupiterSwapOutcome.Unknown, "code $code: $outcome")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `a first answer is a failure only when it proves that nothing was swapped`() = runTest {
+        for (code in refusals) {
+            assertTrue(ultraOutcome({ failed(code) }) is JupiterSwapOutcome.Failure, "code $code")
+            assertTrue(ultraOutcome({ HttpResult(400, """{"code":$code}""") }) is JupiterSwapOutcome.Failure, "HTTP, code $code")
+        }
+        val expired = """{"code":-1,"error":"Order not found, it might have expired"}"""
+        assertTrue(ultraOutcome({ HttpResult(200, expired) }) is JupiterSwapOutcome.Failure)
+        for (code in inconclusive) {
+            val outcome = ultraOutcome({ failed(code) })
+            assertEquals("sig", (outcome as JupiterSwapOutcome.Unknown).signature, "code $code")
+            assertTrue(ultraOutcome({ failed(code) }, { executeSuccess }) is JupiterSwapOutcome.Success, "code $code")
+        }
+        for (status in listOf(408, 409, 429, 499, 500)) {
+            assertTrue(ultraOutcome({ HttpResult(status, "{}") }) is JupiterSwapOutcome.Unknown, "HTTP $status")
+        }
+        assertTrue(ultraOutcome({ HttpResult(400, """{"code":-1001}""") }) is JupiterSwapOutcome.Unknown)
+    }
+
+    @Test
+    fun `a failure on the chain is final, even after a lost answer`() = runTest {
+        assertTrue(ultraOutcome({ throw IOException("dropped") }, { failed(6001) }) is JupiterSwapOutcome.Failure)
+    }
+
+    @Test
+    fun `the signature of an HTTP error is given to the user`() = runTest {
+        val outcome = ultraOutcome({ HttpResult(500, """{"signature":"sig","error":"x"}""") }, { throw IOException("offline") })
+        assertEquals("sig", (outcome as JupiterSwapOutcome.Unknown).signature)
+    }
+
+    @Test
+    fun `a network error before signing is a plain failure`() = runTest {
+        val base = fakeTransport()
+        val offline = object : JupiterHttpTransport by base {
+            override suspend fun get(url: String, headers: Map<String, String>): HttpResult = throw IOException("offline")
+        }
+        val client = JupiterAndroidClient(JupiterClient.keyless(offline), FakeMwaSwapGateway())
+        assertTrue(client.swapViaUltraInternal(null, ultraRequest) is JupiterSwapOutcome.Failure)
+    }
+
+    @Test
+    fun `Success reports what really left and reached the wallet`() = runTest {
+        val json = """{"status":"Success","signature":"s","inputAmountResult":"99","outputAmountResult":"2103","totalInputAmount":"100","totalOutputAmount":"2101"}"""
+        val client = JupiterAndroidClient(JupiterClient.keyless(fakeTransport(executeJson = json)), FakeMwaSwapGateway())
+        val outcome = client.swapViaUltraInternal(sender = null, request = ultraRequest) as JupiterSwapOutcome.Success
+        assertEquals("100" to "2101", outcome.inAmount to outcome.outAmount)
+    }
+
+    @Test
+    fun `strict policy lets USDC through but still blocks other warnings`() = runTest {
+        fun shield(type: String) =
+            """{"warnings":{"${JupiterConstants.SOL_MINT}":[],"${JupiterConstants.USDC_MINT}":[{"type":"$type","message":"m","severity":"warning"}]}}"""
+        suspend fun swap(type: String, review: (SwapReviewContext) -> Unit = {}) =
+            JupiterAndroidClient(JupiterClient.keyless(fakeTransport(shieldJson = shield(type))), FakeMwaSwapGateway())
+                .swapViaUltraInternal(null, ultraRequest, ShieldGuardPolicy.BLOCK_WARNINGS_AND_CRITICAL, { review(it); true })
+
+        var shown = 0
+        assertTrue(swap("HAS_FREEZE_AUTHORITY") { shown = it.shieldWarnings.values.sumOf { w -> w.size } } is JupiterSwapOutcome.Success)
+        assertEquals(1, shown, "the warning must stay visible in the review")
+        assertTrue(swap("NOT_VERIFIED") is JupiterSwapOutcome.BlockedByShield)
     }
 
     @Test

@@ -13,7 +13,10 @@ enum class ShieldGuardPolicy {
     NONE,
     /** Abort the swap if either mint has a `critical` Shield warning, or was not checked by Shield. */
     BLOCK_CRITICAL,
-    /** Abort the swap if either mint has a `warning` or `critical` Shield warning, or was not checked. */
+    /**
+     * Abort the swap if either mint has a `warning` or `critical` Shield warning, or was not checked.
+     * The freeze authority of USDC and USDT is accepted, but still listed for the review.
+     */
     BLOCK_WARNINGS_AND_CRITICAL
 }
 

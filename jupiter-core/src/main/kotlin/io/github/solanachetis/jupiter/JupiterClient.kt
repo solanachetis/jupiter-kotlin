@@ -7,7 +7,7 @@ import kotlinx.serialization.json.*
 import java.io.Closeable
 
 /**
- * Unofficial Kotlin client for Jupiter Ultra v1, Swap v1, Price v3, and Tokens v2 APIs.
+ * Unofficial Kotlin client for Jupiter Swap v2 (formerly Ultra), Swap v1, Price v3, and Tokens v2 APIs.
  *
  * Works on JVM 17+ backends and Android (API 26+).
  */
@@ -31,15 +31,16 @@ class JupiterClient(
     }
 
     // -------------------------------------------------------------------------
-    // Ultra API v1 (/ultra/v1/order, /execute, /shield, /holdings)
+    // Managed swaps: Swap API v2 (/swap/v2/order, /execute), which replaced Ultra v1.
+    // Shield and Holdings are still served on /ultra/v1.
     // -------------------------------------------------------------------------
 
     /**
      * Fetches a swap quote and (when [UltraOrderRequest.taker] is provided) a ready-to-sign
-     * Base64 versioned transaction via `GET /ultra/v1/order`.
+     * Base64 versioned transaction via `GET /swap/v2/order`.
      *
      * Throws [JupiterApiException] if the order is for other mints, another amount or another taker
-     * than requested. The transaction bytes themselves are not decoded.
+     * than requested, or if it holds a transaction without saying which taker it is for. The transaction bytes themselves are not decoded.
      */
     suspend fun getUltraOrder(request: UltraOrderRequest): UltraOrderResponse {
         val params = buildList {
@@ -57,34 +58,34 @@ class JupiterClient(
             }
             request.payer?.let { add("payer" to it) }
         }
-        val url = buildUrl("/ultra/v1/order", params)
+        val endpoint = "/swap/v2/order"
+        val url = buildUrl(endpoint, params)
         val rawBody = executeGet(url)
-        val parsed = decodeJson<UltraOrderResponse>(rawBody, "/ultra/v1/order")
+        val parsed = decodeJson<UltraOrderResponse>(rawBody, endpoint)
         if (parsed.errorCode != null && !parsed.errorMessage.isNullOrBlank()) {
             throw JupiterApiException(
-                message = "Jupiter Ultra order error (${parsed.errorCode}): ${parsed.errorMessage}",
+                message = "Jupiter order error (${parsed.errorCode}): ${parsed.errorMessage}",
                 errorCode = parsed.errorCode
             )
         }
-        val endpoint = "/ultra/v1/order"
         requireSame(endpoint, "inputMint", request.inputMint.trim(), parsed.inputMint)
         requireSame(endpoint, "outputMint", request.outputMint.trim(), parsed.outputMint)
         requireSameAmount(endpoint, "inAmount", request.amount, parsed.inAmount)
-        if (request.taker != null && parsed.taker != null) {
-            requireSame(endpoint, "taker", request.taker.trim(), parsed.taker)
+        if (request.taker != null && (parsed.taker != null || parsed.hasSignableTransaction)) {
+            requireSame(endpoint, "taker", request.taker.trim(), parsed.taker ?: "nothing")
         }
         return parsed
     }
 
     /**
      * Submits a wallet-signed Base64 transaction and its [UltraExecuteRequest.requestId]
-     * to Jupiter's managed landing engine via `POST /ultra/v1/execute`.
+     * to Jupiter's managed landing engine via `POST /swap/v2/execute`.
      */
     suspend fun executeUltraOrder(request: UltraExecuteRequest): UltraExecuteResponse {
-        val url = "$normalizedBaseUrl/ultra/v1/execute"
+        val url = "$normalizedBaseUrl/swap/v2/execute"
         val body = json.encodeToString(request)
         val rawBody = executePost(url, body)
-        return decodeJson(rawBody, "/ultra/v1/execute")
+        return decodeJson(rawBody, "/swap/v2/execute")
     }
 
     /**
@@ -262,22 +263,25 @@ class JupiterClient(
 
     private fun unwrapHttpResult(result: HttpResult, url: String): String {
         if (!result.isSuccess) {
-            val detail = extractErrorDetail(result.body)
+            val body = runCatching { json.parseToJsonElement(result.body) }.getOrNull() as? JsonObject
             throw JupiterApiException(
-                message = "Jupiter API HTTP ${result.statusCode} on $url: $detail",
-                httpStatus = result.statusCode
+                message = "Jupiter API HTTP ${result.statusCode} on $url: ${extractErrorDetail(result.body, body)}",
+                httpStatus = result.statusCode,
+                errorCode = body.primitive("code")?.intOrNull,
+                signature = body.primitive("signature")?.contentOrNull?.takeIf { it.isNotBlank() }
             )
         }
         return result.body
     }
 
-    private fun extractErrorDetail(rawBody: String): String {
+    private fun JsonObject?.primitive(key: String): JsonPrimitive? = this?.get(key) as? JsonPrimitive
+
+    private fun extractErrorDetail(rawBody: String, parsed: JsonObject?): String {
         val trimmed = rawBody.trim()
         if (trimmed.isEmpty()) return "Empty error response"
-        val parsed = runCatching { json.parseToJsonElement(trimmed).jsonObject }.getOrNull()
-        val msg = parsed?.get("error")?.jsonPrimitive?.contentOrNull
-            ?: parsed?.get("message")?.jsonPrimitive?.contentOrNull
-            ?: parsed?.get("errorMessage")?.jsonPrimitive?.contentOrNull
+        val msg = parsed.primitive("error")?.contentOrNull
+            ?: parsed.primitive("message")?.contentOrNull
+            ?: parsed.primitive("errorMessage")?.contentOrNull
         return msg ?: trimmed.take(300)
     }
 

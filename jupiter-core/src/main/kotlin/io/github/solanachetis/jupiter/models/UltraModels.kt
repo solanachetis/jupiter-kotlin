@@ -1,10 +1,11 @@
 package io.github.solanachetis.jupiter.models
 
+import io.github.solanachetis.jupiter.JupiterConstants
 import io.github.solanachetis.jupiter.JupiterValidation
 import kotlinx.serialization.Serializable
 
 /**
- * Request parameters for `GET /ultra/v1/order`.
+ * Request parameters for `GET /swap/v2/order`.
  *
  * Omit [taker] to fetch a quote only (`transaction` will be `null`).
  * Provide [taker] to receive a ready-to-sign Base64 versioned transaction.
@@ -73,7 +74,7 @@ data class PlatformFee(
 )
 
 /**
- * Response from `GET /ultra/v1/order`.
+ * Response from `GET /swap/v2/order`.
  */
 @Serializable
 data class UltraOrderResponse(
@@ -123,7 +124,29 @@ data class UltraExecuteRequest(
 }
 
 /**
- * Response from `POST /ultra/v1/execute`.
+ * What the `code` of a failed `/execute` really proves. Before telling users that a swap failed, and that
+ * they may try again, be sure that it cannot have gone through: otherwise they could pay twice.
+ *
+ * See https://developers.jup.ag/docs/swap/order-and-execute.md
+ */
+object JupiterExecuteCodes {
+    /** The transaction reached the chain and failed there (e.g. 6001, slippage exceeded). Always final. */
+    fun failedOnChain(code: Int?): Boolean = code != null && code > 0
+
+    /**
+     * Jupiter refused the request, so THIS request sent nothing. Final only for the first request of an
+     * order: about a repeated one, it says nothing of what the first did.
+     *
+     * "Failed to land" (-1000, -2000), "unknown" (-1001, -2001) and undocumented codes are left out.
+     */
+    fun refused(code: Int?): Boolean = code in REFUSALS
+
+    // Missing order, invalid or unsigned transaction, invalid block height, expired, rejected.
+    private val REFUSALS = setOf<Int?>(-1, -2, -3, -1002, -1003, -1004, -1005, -2002, -2003, -2004)
+}
+
+/**
+ * Response from `POST /swap/v2/execute`.
  */
 @Serializable
 data class UltraExecuteResponse(
@@ -132,13 +155,22 @@ data class UltraExecuteResponse(
     val slot: String? = null,
     val code: Int? = null,
     val error: String? = null,
+    /** Amount that went through the route, without a fee taken in the input token. */
     val inputAmountResult: String? = null,
-    val outputAmountResult: String? = null
+    /** Amount produced by the route, before a fee taken in the output token. */
+    val outputAmountResult: String? = null,
+    /** What really left the wallet, fees included. */
+    val totalInputAmount: String? = null,
+    /** What really reached the wallet, after fees. */
+    val totalOutputAmount: String? = null
 ) {
     val isSuccess: Boolean
         get() = status.equals("Success", ignoreCase = true) && !signature.isNullOrBlank()
 
-    /** True only when Jupiter explicitly reports a failure. Any other status is inconclusive. */
+    /**
+     * True when Jupiter answers "Failed". This alone does NOT prove that the swap did not go through:
+     * check [code] with [JupiterExecuteCodes] before letting the user try again.
+     */
     val isFailed: Boolean
         get() = status.equals("Failed", ignoreCase = true)
 }
@@ -150,6 +182,15 @@ data class ShieldWarning(
     val severity: String = "info"
 ) {
     val isCritical: Boolean get() = severity.equals("critical", ignoreCase = true)
+
+    /**
+     * True for the freeze authority of USDC and USDT. Their issuers can freeze an account, as for any
+     * regulated stablecoin, so this warning says nothing unusual about these two exact mints.
+     */
+    fun isExpectedFor(mint: String): Boolean =
+        type == "HAS_FREEZE_AUTHORITY" && !isCritical &&
+            (mint == JupiterConstants.USDC_MINT || mint == JupiterConstants.USDT_MINT)
+
     val isWarningOrHigher: Boolean
         get() = severity.equals("warning", ignoreCase = true) || isCritical
 }

@@ -43,7 +43,12 @@ val junitVersion = "5.11.3"
 
 dependencies {
     api(project(":jupiter-core"))
-    api("com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7")
+    // It asks for AndroidX test libraries at run time, which would add test activities and the
+    // REORDER_TASKS permission to every app.
+    api("com.solanamobile:mobile-wallet-adapter-clientlib-ktx:2.0.7") {
+        exclude(group = "androidx.test")
+        exclude(group = "androidx.test.ext")
+    }
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:$coroutinesVersion")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:$serializationVersion")
 

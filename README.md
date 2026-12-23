@@ -4,10 +4,10 @@
 [![JitPack](https://jitpack.io/v/solanachetis/jupiter-kotlin.svg)](https://jitpack.io/#solanachetis/jupiter-kotlin)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-Typed Kotlin client for **Jupiter** (Ultra v1, Swap v1, Shield, Holdings, Price v3, and Tokens v2) on JVM and Android / **Solana Seeker**.
+Typed Kotlin client for **Jupiter** (Swap v2, formerly Ultra, plus Swap v1, Shield, Holdings, Price v3, and Tokens v2) on JVM and Android / **Solana Seeker**.
 
 - **`:jupiter-core`** — lightweight, strictly validated Kotlin client (`JVM 17+` and `Android API 26+`) with pluggable `JupiterHttpTransport` (Ktor CIO by default, or bring OkHttp/Retrofit) and support for `api.jup.ag` both without a key (low rate limit) and with an `x-api-key`.
-- **`:jupiter-android`** — Mobile Wallet Adapter 2.0 / Seed Vault bridge supporting both **Jupiter Ultra** (`/order` → wallet sign → `/execute`) and **Swap v1 + MWA 2.0 `signAndSendTransactions`**, with optional **Shield pre-swap blocking**, a **pre-signature review hook** (plug in [`solana-explain`](https://github.com/solanachetis/solana-explain) or a custom dialog), defensive cancellation/timeout handling, and a Compose-ready `StateFlow`.
+- **`:jupiter-android`** — Mobile Wallet Adapter 2.0 / Seed Vault bridge supporting both **Jupiter Swap v2** (formerly Ultra: `/order` → wallet sign → `/execute`) and **Swap v1 + MWA 2.0 `signAndSendTransactions`**, with optional **Shield pre-swap blocking**, a **pre-signature review hook** (plug in [`solana-explain`](https://github.com/solanachetis/solana-explain) or a custom dialog), defensive cancellation/timeout handling, and a Compose-ready `StateFlow`.
 
 **Unofficial.** A community library, not made or endorsed by Jupiter or Solana Mobile.
 
@@ -31,7 +31,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-core:v0.2.0")
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-core:v0.3.0")
 }
 ```
 
@@ -39,7 +39,7 @@ dependencies {
 
 ```kotlin
 dependencies {
-    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-android:v0.2.0")
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-android:v0.3.0")
 }
 ```
 
@@ -59,7 +59,7 @@ val jupiter = JupiterClient.keyless()
 val shield = jupiter.getShield(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
 println("USDC warnings: ${shield.warningsFor(JupiterConstants.USDC_MINT)}")
 
-// 2. Fetch an Ultra quote / order (0.1 SOL -> USDC)
+// 2. Fetch a Swap v2 quote / order (0.1 SOL -> USDC)
 val order = jupiter.getUltraOrder(
     UltraOrderRequest(
         inputMint = JupiterConstants.SOL_MINT,
@@ -127,7 +127,9 @@ when (outcome) {
 }
 ```
 
-For managed Jupiter landing (gasless / MEV-protected routes via Ultra `/order` + `/execute`), call `jupiterAndroid.swapViaUltra(sender, UltraOrderRequest(..., taker = wallet))` (requires a wallet supporting `signTransactions`).
+For managed Jupiter landing (Swap v2 `/order` + `/execute`, formerly Ultra), call `jupiterAndroid.swapViaUltra(sender, UltraOrderRequest(..., taker = wallet))` (requires a wallet supporting `signTransactions`).
+
+Jupiter recommends this path. `swapViaMwaSend` still uses Swap v1, which works but is no longer the recommended API.
 
 In Jetpack Compose, collect `jupiterAndroid.state.collectAsState()`.
 
@@ -138,10 +140,22 @@ In Jetpack Compose, collect `jupiterAndroid.state.collectAsState()`.
 - **Do not embed a secret Jupiter Pro `x-api-key` inside an Android APK**: proxy requests through your own backend, or use `JupiterClient.keyless()`.
 - **Strict input validation**: all mint and wallet addresses are validated as 32-byte Base58 keys before building URLs, preventing query-parameter injection.
 - **Pre-sign protection**: `ShieldGuardPolicy.BLOCK_CRITICAL` is enabled by default on Android swaps, and `onReviewTransaction` lets you inspect the exact serialized transaction before opening the Seed Vault.
-- **No double payment**: `Unknown` means the swap may have gone through, so do not retry it automatically. Ultra repeats the same signed request to read its status, and only one swap runs at a time per client.
+- **No double payment**: `Unknown` means the swap may have gone through, so do not retry it automatically. after a lost answer, `swapViaUltra` repeats the same signed request, which has the same signature and cannot swap twice. A failure is reported only if the chain reported it, or if Jupiter refused the very first request. Only one swap runs at a time per client.
+- **Strict policy**: `BLOCK_WARNINGS_AND_CRITICAL` accepts the freeze authority of USDC and USDT, which Shield reports as a warning. It stays listed in `shieldWarnings`.
 - **Unchecked tokens are blocked**: if Shield returns nothing about a mint, the swap stops unless the policy is `NONE`.
-- **Responses must match the request**: mints, amount, slippage and taker are compared before signing. The transaction bytes are not decoded; use `onReviewTransaction` to inspect them.
+- **Responses must match the request**: mints, amount and taker are compared before signing, and slippage too for Swap v1. For Swap v2, Jupiter chooses the slippage: show it in your review. The transaction bytes are not decoded; use `onReviewTransaction` to inspect them.
 - **Exception hygiene**: `JupiterApiException` never includes your `x-api-key` header.
+
+## Changes in 0.3.0
+
+- `getUltraOrder`, `executeUltraOrder` and `swapViaUltra` now call Jupiter's Swap v2 instead of Ultra v1. Their names do not change, so your code keeps compiling. Libraries already compiled against 0.2.0 have to be recompiled.
+- **A swap that may have gone through is no longer reported as `Failure`.** After a lost answer, or when Jupiter says "failed to land" or "unknown error", the outcome is `Unknown`, with the signature when there is one. It can take up to 100 seconds.
+- With `jupiter-core` alone, `isFailed` does not prove that nothing was swapped: check the code with `JupiterExecuteCodes`.
+- An order that holds a transaction without naming its taker is refused.
+- `/execute` waits up to 60 seconds for its answer instead of 15.
+- `Success` amounts are what really left and reached the wallet, fees included.
+- The strict Shield policy no longer blocks every USDC and USDT swap.
+- AndroidX test libraries no longer end up in your release app. If you declare `mobile-wallet-adapter-clientlib-ktx` yourself, exclude `androidx.test` and `androidx.test.ext` there too.
 
 ## Tests
 

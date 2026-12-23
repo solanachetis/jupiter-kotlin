@@ -2,6 +2,7 @@ package io.github.solanachetis.jupiter
 
 import io.ktor.client.*
 import io.ktor.client.engine.cio.*
+import io.ktor.client.plugins.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
@@ -23,6 +24,9 @@ data class HttpResult(
  *
  * Implement this interface to plug OkHttp, Retrofit, or any existing HTTP client into
  * `jupiter-core` without using Ktor CIO.
+ *
+ * On a network failure, throw [JupiterApiException] or [java.io.IOException]. Give `postJson` a long
+ * timeout (about 60 s): Jupiter answers `/execute` only once it knows what happened to the swap.
  */
 interface JupiterHttpTransport {
     suspend fun get(url: String, headers: Map<String, String> = emptyMap()): HttpResult
@@ -36,15 +40,18 @@ interface JupiterHttpTransport {
 class JupiterApiException(
     message: String,
     val httpStatus: Int? = null,
+    /** The `code` or `errorCode` of Jupiter's answer, if any. */
     val errorCode: Int? = null,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    /** Transaction signature sent along with the error, if any: use it to check what happened. */
+    val signature: String? = null
 ) : RuntimeException(message, cause)
 
 /**
  * Default [JupiterHttpTransport] backed by Ktor [HttpClient].
  */
 class KtorJupiterHttpTransport(
-    private val httpClient: HttpClient = HttpClient(CIO),
+    private val httpClient: HttpClient = defaultHttpClient(),
     private val ownsClient: Boolean = true
 ) : JupiterHttpTransport, Closeable {
 
@@ -67,6 +74,13 @@ class KtorJupiterHttpTransport(
                 contentType(ContentType.Application.Json)
                 headers.forEach { (k, v) -> header(k, v) }
                 setBody(body)
+                // Only when the plugin is there: some engines refuse this setting otherwise.
+                if (url.endsWith("/execute") && httpClient.pluginOrNull(HttpTimeout) != null) {
+                    timeout {
+                        requestTimeoutMillis = EXECUTE_TIMEOUT_MS
+                        socketTimeoutMillis = EXECUTE_TIMEOUT_MS
+                    }
+                }
             }
             HttpResult(statusCode = response.status.value, body = response.bodyAsText())
         } catch (e: CancellationException) {
@@ -79,6 +93,17 @@ class KtorJupiterHttpTransport(
     override fun close() {
         if (ownsClient) {
             httpClient.close()
+        }
+    }
+
+    private companion object {
+        const val REQUEST_TIMEOUT_MS = 15_000L
+
+        /** A swap can take tens of seconds to be settled. Giving up early only hides its result. */
+        const val EXECUTE_TIMEOUT_MS = 60_000L
+
+        fun defaultHttpClient() = HttpClient(CIO) {
+            install(HttpTimeout) { requestTimeoutMillis = REQUEST_TIMEOUT_MS }
         }
     }
 }
