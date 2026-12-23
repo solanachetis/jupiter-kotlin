@@ -17,6 +17,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.io.IOException
+import java.util.concurrent.ExecutionException
 import java.util.Base64
 
 class JupiterAndroidClientTest {
@@ -293,6 +294,27 @@ class JupiterAndroidClientTest {
         assertTrue(classifySendFailure(true, "declined", answer(ProtocolContract.ERROR_NOT_SIGNED)) is MwaSendResult.Cancelled)
         assertTrue(classifySendFailure(true, "invalid", answer(ProtocolContract.ERROR_INVALID_PAYLOADS)) is MwaSendResult.Failed)
         assertTrue(classifySendFailure(true, "not submitted", answer(ProtocolContract.ERROR_NOT_SUBMITTED)) is MwaSendResult.Unknown)
+    }
+
+    @Test
+    fun `reads the wallet answer wrapped by the Mobile Wallet Adapter client`() {
+        // Exact shape seen on a Seeker with clientlib-ktx 2.0.7 when the user taps Decline.
+        val message = "Failed establishing local association with wallet"
+        fun wrapped(error: Exception) = ExecutionException(error)
+        fun answer(code: Int) = wrapped(JsonRpc20Client.JsonRpc20RemoteException(code, "remote", null))
+
+        val declined = answer(ProtocolContract.ERROR_NOT_SIGNED)
+        assertTrue(classifySendFailure(true, message, declined) is MwaSendResult.Cancelled)
+        assertTrue(classifySignFailure(message, declined) is MwaSignResult.Cancelled)
+
+        val invalid = answer(ProtocolContract.ERROR_INVALID_PAYLOADS)
+        assertTrue(classifySendFailure(true, message, invalid) is MwaSendResult.Failed)
+        assertTrue(classifySignFailure(message, invalid) is MwaSignResult.Failed)
+
+        // Still uncertain: the wallet may have broadcast the transaction.
+        for (error in listOf(answer(ProtocolContract.ERROR_NOT_SUBMITTED), wrapped(IOException("closed")))) {
+            assertTrue(classifySendFailure(true, message, error) is MwaSendResult.Unknown)
+        }
     }
 
     @Test
