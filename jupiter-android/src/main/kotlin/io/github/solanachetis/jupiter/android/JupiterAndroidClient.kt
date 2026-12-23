@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Mobile Wallet Adapter 2.0 / Seed Vault signing.
  *
  * Supports both:
- * - [swapViaUltra]: Jupiter Ultra `/order` + wallet `signTransactions` + `/execute` (managed landing)
+ * - [swapViaUltra]: Jupiter Swap v2 (formerly Ultra) `/order` + wallet `signTransactions` + `/execute` (managed landing)
  * - [swapViaMwaSend]: Jupiter Swap v1 `/quote` + `/swap` + MWA 2.0 `signAndSendTransactions`
  *
  * Only one swap runs at a time per client: a second call returns [JupiterSwapOutcome.AlreadyInProgress].
@@ -57,7 +57,7 @@ class JupiterAndroidClient(
     )
 
     /**
-     * Swaps through Jupiter Ultra. [JupiterSwapOutcome.Success] means Jupiter reported the swap as
+     * Swaps through Jupiter Swap v2, formerly Ultra. [JupiterSwapOutcome.Success] means Jupiter reported the swap as
      * successful. If the connection drops after the signed transaction was submitted, the same
      * request is sent again to read its status, which never creates a second swap.
      */
@@ -95,7 +95,7 @@ class JupiterAndroidClient(
 
             val txBase64 = order.transaction
             if (txBase64.isNullOrBlank()) {
-                return@runSwap fail("Jupiter /ultra/v1/order returned no transaction to sign")
+                return@runSwap fail("Jupiter /swap/v2/order returned no transaction to sign")
             }
             val unsignedBytes = decodeTransaction(txBase64)
                 ?: return@runSwap fail("Jupiter returned invalid Base64 transaction bytes")
@@ -155,7 +155,7 @@ class JupiterAndroidClient(
 
     /**
      * Submits the signed order and, when the answer is lost or inconclusive, repeats the exact same
-     * request. Jupiter documents this as the way to poll a swap's status, for up to two minutes.
+     * request to read its status. It carries the same signature, so it can never swap twice on-chain.
      */
     private suspend fun executeUntilFinal(
         order: UltraOrderResponse,
@@ -176,13 +176,13 @@ class JupiterAndroidClient(
                         _state.value = JupiterSwapState.Completed(landed)
                         result = JupiterSwapOutcome.Success(
                             signature = landed,
-                            inAmount = exec.inputAmountResult ?: order.inAmount,
-                            outAmount = exec.outputAmountResult ?: order.outAmount,
+                            inAmount = exec.totalInputAmount ?: exec.inputAmountResult ?: order.inAmount,
+                            outAmount = exec.totalOutputAmount ?: exec.outputAmountResult ?: order.outAmount,
                             executeResponse = exec
                         )
-                    } else if (exec.isFailed) {
+                    } else if (exec.isFailed && !exec.isUnknownError && (firstAttempt || !exec.isMissingOrder)) {
                         result = fail(
-                            exec.error ?: "Jupiter Ultra execution failed (status=${exec.status}, code=${exec.code})"
+                            exec.error ?: "Jupiter execution failed (status=${exec.status}, code=${exec.code})"
                         )
                     } else {
                         lastProblem = "inconclusive status '${exec.status}' (code=${exec.code})"
@@ -311,11 +311,11 @@ class JupiterAndroidClient(
         _state.value = JupiterSwapState.CheckingShield
         val shield = jupiter.getShield(mints)
         val unchecked = mints.map { it.trim() }.filterNot { shield.isChecked(it) }.toSet()
-        val risky = mints.map { it.trim() }.any {
+        val risky = mints.map { it.trim() }.any { mint ->
             if (policy == ShieldGuardPolicy.BLOCK_WARNINGS_AND_CRITICAL) {
-                shield.hasWarningsOrHigher(it)
+                shield.warningsFor(mint).any { it.isWarningOrHigher && !it.isExpectedFor(mint) }
             } else {
-                shield.hasCriticalWarnings(it)
+                shield.hasCriticalWarnings(mint)
             }
         }
         val blocked = if (risky || unchecked.isNotEmpty()) {
@@ -385,7 +385,7 @@ class JupiterAndroidClient(
     companion object {
         const val DEFAULT_WALLET_TIMEOUT_MS = 60_000L
 
-        /** Stays under the two minutes during which Jupiter answers a repeated `/execute`. */
+        /** Longer than a transaction stays valid, so a swap that can still land has time to be reported. */
         internal const val EXECUTE_STATUS_WINDOW_MS = 100_000L
         internal const val EXECUTE_RETRY_DELAY_MS = 2_000L
     }

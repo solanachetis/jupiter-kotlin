@@ -1,10 +1,11 @@
 package io.github.solanachetis.jupiter.models
 
+import io.github.solanachetis.jupiter.JupiterConstants
 import io.github.solanachetis.jupiter.JupiterValidation
 import kotlinx.serialization.Serializable
 
 /**
- * Request parameters for `GET /ultra/v1/order`.
+ * Request parameters for `GET /swap/v2/order`.
  *
  * Omit [taker] to fetch a quote only (`transaction` will be `null`).
  * Provide [taker] to receive a ready-to-sign Base64 versioned transaction.
@@ -73,7 +74,7 @@ data class PlatformFee(
 )
 
 /**
- * Response from `GET /ultra/v1/order`.
+ * Response from `GET /swap/v2/order`.
  */
 @Serializable
 data class UltraOrderResponse(
@@ -122,8 +123,12 @@ data class UltraExecuteRequest(
     }
 }
 
+private const val CODE_MISSING_ORDER = -1
+private const val CODE_UNKNOWN_AGGREGATOR = -1001
+private const val CODE_UNKNOWN_RFQ = -2001
+
 /**
- * Response from `POST /ultra/v1/execute`.
+ * Response from `POST /swap/v2/execute`.
  */
 @Serializable
 data class UltraExecuteResponse(
@@ -132,8 +137,14 @@ data class UltraExecuteResponse(
     val slot: String? = null,
     val code: Int? = null,
     val error: String? = null,
+    /** Amount that went through the route, without a fee taken in the input token. */
     val inputAmountResult: String? = null,
-    val outputAmountResult: String? = null
+    /** Amount produced by the route, before a fee taken in the output token. */
+    val outputAmountResult: String? = null,
+    /** What really left the wallet, fees included. */
+    val totalInputAmount: String? = null,
+    /** What really reached the wallet, after fees. */
+    val totalOutputAmount: String? = null
 ) {
     val isSuccess: Boolean
         get() = status.equals("Success", ignoreCase = true) && !signature.isNullOrBlank()
@@ -141,6 +152,14 @@ data class UltraExecuteResponse(
     /** True only when Jupiter explicitly reports a failure. Any other status is inconclusive. */
     val isFailed: Boolean
         get() = status.equals("Failed", ignoreCase = true)
+
+    /** True when Jupiter says "Failed" but does not know why: the swap may still have gone through. */
+    val isUnknownError: Boolean
+        get() = code == CODE_UNKNOWN_AGGREGATOR || code == CODE_UNKNOWN_RFQ
+
+    /** True when Jupiter no longer knows this order. On a repeated request, that proves nothing. */
+    val isMissingOrder: Boolean
+        get() = code == CODE_MISSING_ORDER
 }
 
 @Serializable
@@ -150,6 +169,15 @@ data class ShieldWarning(
     val severity: String = "info"
 ) {
     val isCritical: Boolean get() = severity.equals("critical", ignoreCase = true)
+
+    /**
+     * True for the freeze authority of USDC and USDT. Their issuers can freeze an account, as for any
+     * regulated stablecoin, so this warning says nothing unusual about these two exact mints.
+     */
+    fun isExpectedFor(mint: String): Boolean =
+        type == "HAS_FREEZE_AUTHORITY" && !isCritical &&
+            (mint == JupiterConstants.USDC_MINT || mint == JupiterConstants.USDT_MINT)
+
     val isWarningOrHigher: Boolean
         get() = severity.equals("warning", ignoreCase = true) || isCritical
 }

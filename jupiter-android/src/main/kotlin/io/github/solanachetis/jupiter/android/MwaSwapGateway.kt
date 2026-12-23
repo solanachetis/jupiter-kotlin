@@ -99,7 +99,7 @@ private val EXPLICIT_REFUSAL_CODES = setOf(
  */
 interface MwaSwapGateway {
     /**
-     * Signs [unsignedTxBytes] without broadcasting (required by Jupiter Ultra `/execute`).
+     * Signs [unsignedTxBytes] without broadcasting (required by Jupiter Swap v2 `/execute`).
      */
     suspend fun signTransaction(
         sender: ActivityResultSender?,

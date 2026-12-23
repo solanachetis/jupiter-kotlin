@@ -34,13 +34,13 @@ class JupiterAndroidClientTest {
     ): JupiterHttpTransport = object : JupiterHttpTransport {
         override suspend fun get(url: String, headers: Map<String, String>): HttpResult = when {
             url.contains("/ultra/v1/shield") -> HttpResult(200, shieldJson)
-            url.contains("/ultra/v1/order") -> HttpResult(200, orderJson)
+            url.contains("/swap/v2/order") -> HttpResult(200, orderJson)
             url.contains("/swap/v1/quote") -> HttpResult(200, quoteJson)
             else -> HttpResult(404, "{}")
         }
 
         override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult = when {
-            url.contains("/ultra/v1/execute") -> HttpResult(200, executeJson)
+            url.contains("/swap/v2/execute") -> HttpResult(200, executeJson)
             url.contains("/swap/v1/swap") -> HttpResult(200, swapJson)
             else -> HttpResult(404, "{}")
         }
@@ -202,7 +202,7 @@ class JupiterAndroidClientTest {
         val base = fakeTransport()
         return object : JupiterHttpTransport by base {
             override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult {
-                if (!url.contains("/ultra/v1/execute")) return base.postJson(url, body, headers)
+                if (!url.contains("/swap/v2/execute")) return base.postJson(url, body, headers)
                 bodies += body
                 return execute(bodies.size)
             }
@@ -261,6 +261,51 @@ class JupiterAndroidClientTest {
             assertTrue(client.swapViaUltraInternal(sender = null, request = ultraRequest) is JupiterSwapOutcome.Failure)
             assertEquals(1, bodies.size)
         }
+    }
+
+    @Test
+    fun `Ultra does not call a swap failed when Jupiter does not know`() = runTest {
+        val missingOrder = HttpResult(200, """{"status":"Failed","code":-1,"error":"missing cached order"}""")
+        val unknownErrors = listOf(-1001, -2001).map { HttpResult(200, """{"status":"Failed","code":$it}""") }
+
+        // First answer lost, then the order is no longer known: the swap may have gone through.
+        val lost = JupiterAndroidClient(
+            JupiterClient.keyless(executeTransport(mutableListOf()) { attempt ->
+                if (attempt == 1) throw JupiterApiException("connection dropped") else missingOrder
+            }),
+            FakeMwaSwapGateway()
+        )
+        assertTrue(lost.swapViaUltraInternal(sender = null, request = ultraRequest) is JupiterSwapOutcome.Unknown)
+
+        for (answer in unknownErrors) {
+            val client = JupiterAndroidClient(
+                JupiterClient.keyless(executeTransport(mutableListOf()) { if (it == 1) answer else executeSuccess }),
+                FakeMwaSwapGateway()
+            )
+            assertTrue(client.swapViaUltraInternal(sender = null, request = ultraRequest) is JupiterSwapOutcome.Success)
+        }
+    }
+
+    @Test
+    fun `Success reports what really left and reached the wallet`() = runTest {
+        val json = """{"status":"Success","signature":"s","inputAmountResult":"99","outputAmountResult":"2103","totalInputAmount":"100","totalOutputAmount":"2101"}"""
+        val client = JupiterAndroidClient(JupiterClient.keyless(fakeTransport(executeJson = json)), FakeMwaSwapGateway())
+        val outcome = client.swapViaUltraInternal(sender = null, request = ultraRequest) as JupiterSwapOutcome.Success
+        assertEquals("100" to "2101", outcome.inAmount to outcome.outAmount)
+    }
+
+    @Test
+    fun `strict policy lets USDC through but still blocks other warnings`() = runTest {
+        fun shield(type: String) =
+            """{"warnings":{"${JupiterConstants.SOL_MINT}":[],"${JupiterConstants.USDC_MINT}":[{"type":"$type","message":"m","severity":"warning"}]}}"""
+        suspend fun swap(type: String, review: (SwapReviewContext) -> Unit = {}) =
+            JupiterAndroidClient(JupiterClient.keyless(fakeTransport(shieldJson = shield(type))), FakeMwaSwapGateway())
+                .swapViaUltraInternal(null, ultraRequest, ShieldGuardPolicy.BLOCK_WARNINGS_AND_CRITICAL, { review(it); true })
+
+        var shown = 0
+        assertTrue(swap("HAS_FREEZE_AUTHORITY") { shown = it.shieldWarnings.values.sumOf { w -> w.size } } is JupiterSwapOutcome.Success)
+        assertEquals(1, shown, "the warning must stay visible in the review")
+        assertTrue(swap("NOT_VERIFIED") is JupiterSwapOutcome.BlockedByShield)
     }
 
     @Test
