@@ -1,0 +1,131 @@
+package io.github.solanachetis.jupiter
+
+import io.github.solanachetis.jupiter.models.*
+import kotlinx.coroutines.test.runTest
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+
+class JupiterClientTest {
+
+    companion object {
+        // Captured verbatim from live https://lite-api.jup.ag/ultra/v1/order
+        const val LIVE_ULTRA_ORDER_JSON = """
+            {"swapType":"aggregator","inAmount":"100000000","outAmount":"5854399","otherAmountThreshold":"5854399","swapMode":"ExactIn","slippageBps":0,"priceImpactPct":"-0.00011376411913579656","routePlan":[{"percent":100,"bps":10000,"usdValue":5.851466297768219,"swapInfo":{"ammKey":"DynamicSwap11111111111111111111111111111112","label":"Dynamic Swap","inputMint":"So11111111111111111111111111111111111111112","outputMint":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","inAmount":"100000000","outAmount":"5855570"}}],"feeMint":"So11111111111111111111111111111111111111112","feeBps":2,"platformFee":{"feeBps":2,"feeMint":"So11111111111111111111111111111111111111112"},"signatureFeeLamports":0,"prioritizationFeeLamports":0,"rentFeeLamports":0,"transaction":null,"gasless":false,"taker":null,"inputMint":"So11111111111111111111111111111111111111112","outputMint":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","router":"metis","requestId":"01a2a3af-3084-70ce-aec8-e76bf14e1de1","inUsdValue":5.852132060417139,"outUsdValue":5.851466297768219,"swapUsdValue":5.851466297768219,"priceImpact":-0.011376411913579656,"mode":"ultra"}
+        """
+
+        // Captured verbatim from live https://lite-api.jup.ag/ultra/v1/shield
+        const val LIVE_SHIELD_JSON = """
+            {"warnings":{"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v":[{"type":"HAS_FREEZE_AUTHORITY","message":"The authority's owner has the ability to freeze your token account, preventing you from further trading","severity":"warning"},{"type":"HAS_MINT_AUTHORITY","message":"The authority's owner has the ability to mint more tokens","severity":"info"}],"So11111111111111111111111111111111111111112":[]}}
+        """
+
+        // Captured verbatim from live https://lite-api.jup.ag/swap/v1/quote
+        const val LIVE_SWAP_QUOTE_JSON = """
+            {"inputMint":"So11111111111111111111111111111111111111112","inAmount":"100000000","outputMint":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","outAmount":"5854615","otherAmountThreshold":"5825342","swapMode":"ExactIn","slippageBps":50,"platformFee":null,"priceImpactPct":"0","routePlan":[{"swapInfo":{"ammKey":"AVBj9qZtTU3RsDM49naJzsftL4CitsLtyu7WVS8VCtia","label":"Meteora DLMM Pro","inputMint":"So11111111111111111111111111111111111111112","outputMint":"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v","inAmount":"100000000","outAmount":"5854615"},"percent":100,"bps":null}],"contextSlot":485061584,"swapUsdValue":"5.851277793608310"}
+        """
+
+        // Captured verbatim from live https://lite-api.jup.ag/price/v3
+        const val LIVE_PRICE_V3_JSON = """
+            {"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v":{"createdAt":"2024-06-05T08:55:25.527Z","liquidity":475834267.81970906,"usdPrice":0.9994897040257368,"blockId":485061660,"decimals":6,"priceChange24h":-0.02144923775927291},"So11111111111111111111111111111111111111112":{"createdAt":"2024-06-05T08:55:25.527Z","liquidity":815118483.2184185,"usdPrice":58.52447479292615,"blockId":485061643,"decimals":9,"priceChange24h":2.4116327311922015}}
+        """
+    }
+
+    private fun fakeTransport(
+        onGet: (String, Map<String, String>) -> HttpResult = { _, _ -> HttpResult(404, "{}") },
+        onPost: (String, String, Map<String, String>) -> HttpResult = { _, _, _ -> HttpResult(404, "{}") }
+    ): JupiterHttpTransport = object : JupiterHttpTransport {
+        override suspend fun get(url: String, headers: Map<String, String>): HttpResult = onGet(url, headers)
+        override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult =
+            onPost(url, body, headers)
+    }
+
+    @Test
+    fun `parses live Ultra order, Shield, Price v3, Holdings, and Tokens v2 responses`() = runTest {
+        var capturedHeaders: Map<String, String> = emptyMap()
+        val transport = fakeTransport(
+            onGet = { url, headers ->
+                capturedHeaders = headers
+                when {
+                    url.contains("/ultra/v1/order") -> HttpResult(200, LIVE_ULTRA_ORDER_JSON)
+                    url.contains("/ultra/v1/shield") -> HttpResult(200, LIVE_SHIELD_JSON)
+                    url.contains("/ultra/v1/holdings/") -> HttpResult(200, """{"amount":"500000000","uiAmount":0.5,"uiAmountString":"0.5","tokens":{}}""")
+                    url.contains("/price/v3") -> HttpResult(200, LIVE_PRICE_V3_JSON)
+                    url.contains("/tokens/v2/search") -> HttpResult(200, """[{"id":"${JupiterConstants.USDC_MINT}","name":"USD Coin","symbol":"USDC","decimals":6,"isVerified":true,"organicScore":100.0}]""")
+                    else -> HttpResult(404, """{"error":"not found"}""")
+                }
+            }
+        )
+
+        val client = JupiterClient.pro(apiKey = "secret-key-123", transport = transport)
+
+        val order = client.getUltraOrder(
+            UltraOrderRequest(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT, 100_000_000L)
+        )
+        assertEquals("secret-key-123", capturedHeaders["x-api-key"])
+        assertEquals("01a2a3af-3084-70ce-aec8-e76bf14e1de1", order.requestId)
+        assertEquals("5854399", order.outAmount)
+        assertEquals("metis", order.router)
+        assertFalse(order.hasSignableTransaction)
+
+        val shield = client.getShield(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
+        assertTrue(shield.warningsFor(JupiterConstants.SOL_MINT).isEmpty())
+        assertTrue(shield.hasWarningsOrHigher(JupiterConstants.USDC_MINT))
+        assertFalse(shield.hasCriticalWarnings(JupiterConstants.USDC_MINT))
+
+        val holdings = client.getHoldings("Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP")
+        assertEquals("500000000", holdings.amount)
+
+        val prices = client.getPrices(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
+        assertEquals(58.52447479292615, prices[JupiterConstants.SOL_MINT]?.usdPrice)
+
+        val tokens = client.searchTokens("USDC")
+        assertEquals(1, tokens.size)
+        assertEquals("USDC", tokens.first().symbol)
+        assertTrue(tokens.first().isVerified)
+    }
+
+    @Test
+    fun `Swap v1 forwards unmodified rawQuote JSON to buildSwapTransaction`() = runTest {
+        var postedBody = ""
+        val transport = fakeTransport(
+            onGet = { _, _ -> HttpResult(200, LIVE_SWAP_QUOTE_JSON) },
+            onPost = { _, body, _ ->
+                postedBody = body
+                HttpResult(200, """{"swapTransaction":"AQIDBA==","lastValidBlockHeight":485062000}""")
+            }
+        )
+        val client = JupiterClient.lite(transport)
+
+        val quote = client.getSwapQuote(
+            SwapQuoteRequest(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT, 100_000_000L, slippageBps = 50)
+        )
+        assertEquals("5854615", quote.outAmount)
+        assertEquals("Meteora DLMM Pro", quote.routePlan.first().swapInfo.label)
+
+        val tx = client.buildSwapTransaction(
+            SwapTransactionRequest(
+                userPublicKey = "Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP",
+                quoteResponse = quote
+            )
+        )
+        assertEquals("AQIDBA==", tx.swapTransaction)
+        assertTrue(postedBody.contains("\"contextSlot\":485061584"))
+    }
+
+    @Test
+    fun `HTTP 429 and API errors throw JupiterApiException without leaking API key`() = runTest {
+        val secretKey = "super-secret-jup-key"
+        val transport = fakeTransport(
+            onGet = { _, _ -> HttpResult(429, """{"error":"Rate limit exceeded"}""") }
+        )
+        val client = JupiterClient.pro(apiKey = secretKey, transport = transport)
+
+        val ex = assertThrows(JupiterApiException::class.java) {
+            kotlinx.coroutines.runBlocking {
+                client.getPrices(listOf(JupiterConstants.SOL_MINT))
+            }
+        }
+        assertEquals(429, ex.httpStatus)
+        assertTrue(ex.message!!.contains("Rate limit exceeded"))
+        assertFalse(ex.message!!.contains(secretKey), "Exception message must never leak x-api-key")
+    }
+}

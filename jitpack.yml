@@ -1,0 +1,7 @@
+jdk:
+  - openjdk17
+before_install:
+  - curl -sL https://services.gradle.org/distributions/gradle-8.11.1-bin.zip -o /tmp/gradle-8.11.1.zip
+  - unzip -qo /tmp/gradle-8.11.1.zip -d /tmp
+install:
+  - /tmp/gradle-8.11.1/bin/gradle :jupiter-core:publishToMavenLocal :jupiter-android:publishToMavenLocal -x test --no-daemon

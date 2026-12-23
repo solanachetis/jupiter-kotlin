@@ -1,0 +1,6 @@
+jupiter-kotlin
+Copyright 2026 SolanaChetis
+
+This product is an unofficial community library for calling Jupiter Ultra, Swap, Price,
+and Token APIs from Kotlin (JVM and Android / Solana Seeker).
+It is not made by, affiliated with, or endorsed by Jupiter or Solana Mobile.

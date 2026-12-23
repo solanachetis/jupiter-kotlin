@@ -1,0 +1,150 @@
+# jupiter-kotlin
+
+[![CI](https://github.com/solanachetis/jupiter-kotlin/actions/workflows/ci.yml/badge.svg)](https://github.com/solanachetis/jupiter-kotlin/actions/workflows/ci.yml)
+[![JitPack](https://jitpack.io/v/solanachetis/jupiter-kotlin.svg)](https://jitpack.io/#solanachetis/jupiter-kotlin)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
+Typed Kotlin client for **Jupiter** (Ultra v1, Swap v1, Shield, Holdings, Price v3, and Tokens v2) on JVM and Android / **Solana Seeker**.
+
+- **`:jupiter-core`** — lightweight, strictly validated Kotlin client (`JVM 17+` and `Android API 26+`) with pluggable `JupiterHttpTransport` (Ktor CIO by default, or bring OkHttp/Retrofit) and support for both the free Lite tier (`lite-api.jup.ag`) and Pro tier (`api.jup.ag` with `x-api-key`).
+- **`:jupiter-android`** — Mobile Wallet Adapter 2.0 / Seed Vault bridge supporting both **Jupiter Ultra** (`/order` → wallet sign → `/execute`) and **Swap v1 + MWA 2.0 `signAndSendTransactions`**, with optional **Shield pre-swap blocking**, a **pre-signature review hook** (plug in [`solana-explain`](https://github.com/solanachetis/solana-explain) or a custom dialog), defensive cancellation/timeout handling, and a Compose-ready `StateFlow`.
+
+**Unofficial.** A community library, not made or endorsed by Jupiter or Solana Mobile.
+
+---
+
+## Install
+
+In `settings.gradle.kts`, add JitPack to your repositories:
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://jitpack.io")
+    }
+}
+```
+
+**On a JVM backend (Ktor / Spring Boot)** — no Android dependencies:
+
+```kotlin
+dependencies {
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-core:v0.1.0")
+}
+```
+
+**In an Android / Solana Seeker app** — includes `:jupiter-core` and MWA 2.0:
+
+```kotlin
+dependencies {
+    implementation("com.github.solanachetis.jupiter-kotlin:jupiter-android:v0.1.0")
+}
+```
+
+---
+
+## Use (`:jupiter-core`)
+
+```kotlin
+import io.github.solanachetis.jupiter.JupiterClient
+import io.github.solanachetis.jupiter.JupiterConstants
+import io.github.solanachetis.jupiter.models.UltraOrderRequest
+
+// Free tier (rate-limited, great for prototyping). Use JupiterClient.pro(apiKey) in production.
+val jupiter = JupiterClient.lite()
+
+// 1. Check token safety warnings via Jupiter Shield
+val shield = jupiter.getShield(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
+println("USDC warnings: ${shield.warningsFor(JupiterConstants.USDC_MINT)}")
+
+// 2. Fetch an Ultra quote / order (0.1 SOL -> USDC)
+val order = jupiter.getUltraOrder(
+    UltraOrderRequest(
+        inputMint = JupiterConstants.SOL_MINT,
+        outputMint = JupiterConstants.USDC_MINT,
+        amount = 100_000_000L
+    )
+)
+println("Expected USDC (atomic): ${order.outAmount}, router=${order.router}")
+
+// 3. Fetch live USD prices (Price v3)
+val prices = jupiter.getPrices(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
+println("SOL price: ${prices[JupiterConstants.SOL_MINT]?.usdPrice}")
+```
+
+---
+
+## Use in an Android / Seeker app (`:jupiter-android`)
+
+```kotlin
+import android.net.Uri
+import io.github.solanachetis.jupiter.JupiterClient
+import io.github.solanachetis.jupiter.JupiterConstants
+import io.github.solanachetis.jupiter.android.JupiterAndroidClient
+import io.github.solanachetis.jupiter.android.JupiterSwapOutcome
+import io.github.solanachetis.jupiter.android.ShieldGuardPolicy
+import io.github.solanachetis.jupiter.models.SwapQuoteRequest
+
+val jupiterAndroid = JupiterAndroidClient(
+    identityUri = Uri.parse("https://your-app.example"),
+    iconUri = Uri.parse("favicon.ico"),
+    identityName = "Your Seeker App",
+    jupiter = JupiterClient.lite()
+)
+
+// Recommended MWA 2.0 path (Swap v1 + signAndSendTransactions) with Shield check & pre-sign review:
+val outcome = jupiterAndroid.swapViaMwaSend(
+    sender = activityResultSender,
+    quoteRequest = SwapQuoteRequest(
+        inputMint = JupiterConstants.SOL_MINT,
+        outputMint = JupiterConstants.USDC_MINT,
+        amount = 100_000_000L,
+        slippageBps = 50
+    ),
+    userPublicKey = connectedWalletBase58,
+    shieldPolicy = ShieldGuardPolicy.BLOCK_CRITICAL,
+    onReviewTransaction = { ctx ->
+        // Optional: inspect ctx.unsignedTransactionBase64 (e.g. with solana-explain) and confirm with user
+        confirmWithUser(ctx)
+    }
+)
+
+when (outcome) {
+    is JupiterSwapOutcome.Success -> println("Landed signature: ${outcome.signature}")
+    is JupiterSwapOutcome.BlockedByShield -> println("Blocked by Shield: ${outcome.warnings}")
+    JupiterSwapOutcome.RejectedInReview -> println("Cancelled during review")
+    is JupiterSwapOutcome.Cancelled -> println("Cancelled in wallet: ${outcome.reason}")
+    is JupiterSwapOutcome.NoWalletFound -> println("No MWA wallet installed")
+    is JupiterSwapOutcome.Failure -> println("Swap failed: ${outcome.reason}")
+}
+```
+
+For managed Jupiter landing (gasless / MEV-protected routes via Ultra `/order` + `/execute`), call `jupiterAndroid.swapViaUltra(sender, UltraOrderRequest(..., taker = wallet))` (requires a wallet supporting `signTransactions`).
+
+In Jetpack Compose, collect `jupiterAndroid.state.collectAsState()`.
+
+---
+
+## Security notes
+
+- **Do not embed a secret Jupiter Pro `x-api-key` inside an Android APK**: proxy requests through your own backend, or use `JupiterClient.lite()` for client-side prototyping.
+- **Strict input validation**: all mint and wallet addresses are validated as 32-byte Base58 keys before building URLs, preventing query-parameter injection.
+- **Pre-sign protection**: `ShieldGuardPolicy.BLOCK_CRITICAL` is enabled by default on Android swaps, and `onReviewTransaction` lets you inspect the exact serialized transaction before opening the Seed Vault.
+- **Exception hygiene**: `JupiterApiException` never includes your `x-api-key` header.
+
+## Tests
+
+```sh
+# Offline unit tests (includes live-captured Jupiter JSON schema fixtures)
+gradle :jupiter-core:check
+gradle :jupiter-android:testDebugUnitTest
+
+# Optional live test against https://lite-api.jup.ag
+JUPITER_LIVE=1 gradle :jupiter-core:test --tests '*LiveTest'
+```
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
