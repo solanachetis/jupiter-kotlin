@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
+import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,7 +60,8 @@ class JupiterAndroidClient(
     /**
      * Swaps through Jupiter Swap v2, formerly Ultra. [JupiterSwapOutcome.Success] means Jupiter reported the swap as
      * successful. If the connection drops after the signed transaction was submitted, the same
-     * request is sent again to read its status, which never creates a second swap.
+     * request is sent again: it never creates a second swap. When no answer settles what happened,
+     * the outcome is [JupiterSwapOutcome.Unknown].
      */
     suspend fun swapViaUltra(
         sender: ActivityResultSender,
@@ -155,7 +157,10 @@ class JupiterAndroidClient(
 
     /**
      * Submits the signed order and, when the answer is lost or inconclusive, repeats the exact same
-     * request to read its status. It carries the same signature, so it can never swap twice on-chain.
+     * request. It carries the same signature, so it can never swap twice on-chain.
+     *
+     * A failure is final only if the chain itself reported it, or if Jupiter refused the very first
+     * request. A refusal of a repeated request says nothing about the first one.
      */
     private suspend fun executeUntilFinal(
         order: UltraOrderResponse,
@@ -180,7 +185,8 @@ class JupiterAndroidClient(
                             outAmount = exec.totalOutputAmount ?: exec.outputAmountResult ?: order.outAmount,
                             executeResponse = exec
                         )
-                    } else if (exec.isFailed && !exec.isUnknownError && (firstAttempt || !exec.isMissingOrder)) {
+                    } else if (isFinalFailure(exec.code, firstAttempt)) {
+                        // Jupiter may send a code without a status, for example for an expired order.
                         result = fail(
                             exec.error ?: "Jupiter execution failed (status=${exec.status}, code=${exec.code})"
                         )
@@ -188,12 +194,14 @@ class JupiterAndroidClient(
                         lastProblem = "inconclusive status '${exec.status}' (code=${exec.code})"
                     }
                 } catch (e: JupiterApiException) {
-                    // A refusal of the very first submission means nothing was broadcast.
-                    if (firstAttempt && e.isDefinitiveRejection()) {
+                    signature = e.signature ?: signature
+                    if (e.isFinalFailure(firstAttempt)) {
                         result = fail(e.message ?: "Jupiter refused the transaction", e)
                     } else {
                         lastProblem = e.message ?: lastProblem
                     }
+                } catch (e: IOException) {
+                    lastProblem = e.message ?: lastProblem
                 }
                 firstAttempt = false
                 if (result == null) delay(EXECUTE_RETRY_DELAY_MS)
@@ -204,10 +212,15 @@ class JupiterAndroidClient(
         return final ?: unknown("Could not confirm the swap: $lastProblem", signature)
     }
 
-    private fun JupiterApiException.isDefinitiveRejection(): Boolean {
-        val status = httpStatus ?: return false
-        return status in 400..499 && status != 408 && status != 429
-    }
+    private fun isFinalFailure(code: Int?, firstAttempt: Boolean): Boolean =
+        JupiterExecuteCodes.failedOnChain(code) || (firstAttempt && JupiterExecuteCodes.refused(code))
+
+    private fun JupiterApiException.isFinalFailure(firstAttempt: Boolean): Boolean =
+        if (errorCode != null) {
+            isFinalFailure(errorCode, firstAttempt)
+        } else {
+            firstAttempt && httpStatus in REFUSAL_HTTP_STATUSES
+        }
 
     /**
      * Swaps through Swap v1, letting the wallet sign and broadcast the transaction.
@@ -344,7 +357,9 @@ class JupiterAndroidClient(
         return try {
             block(progress)
         } catch (e: JupiterApiException) {
-            fail(e.message ?: "Jupiter API error", e)
+            failOrUnknown(progress, e.message ?: "Jupiter API error", e)
+        } catch (e: IOException) {
+            failOrUnknown(progress, e.message ?: "Network error", e)
         } catch (e: Throwable) {
             // Includes external coroutine cancellation (e.g. screen closed): never stay stuck mid-swap.
             if (progress.mayHaveBeenSent) {
@@ -357,6 +372,9 @@ class JupiterAndroidClient(
             swapInProgress.set(false)
         }
     }
+
+    private fun failOrUnknown(progress: SwapProgress, reason: String, cause: Throwable): JupiterSwapOutcome =
+        if (progress.mayHaveBeenSent) unknown(reason) else fail(reason, cause)
 
     private fun idle(outcome: JupiterSwapOutcome): JupiterSwapOutcome {
         _state.value = JupiterSwapState.Idle
@@ -388,5 +406,8 @@ class JupiterAndroidClient(
         /** Longer than a transaction stays valid, so a swap that can still land has time to be reported. */
         internal const val EXECUTE_STATUS_WINDOW_MS = 100_000L
         internal const val EXECUTE_RETRY_DELAY_MS = 2_000L
+
+        /** Without a Jupiter code, only these answers prove that the first request was not accepted. */
+        private val REFUSAL_HTTP_STATUSES = setOf<Int?>(400, 401, 403, 404, 413, 422)
     }
 }

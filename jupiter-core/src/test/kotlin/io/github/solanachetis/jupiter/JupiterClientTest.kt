@@ -174,6 +174,33 @@ class JupiterClientTest {
     }
 
     @Test
+    fun `rejects a transaction that does not say which taker it is for`() = runTest {
+        val request = orderRequest.copy(taker = "Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP")
+        fun client(json: String) = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
+        val unnamed = LIVE_ULTRA_ORDER_JSON.replace("\"transaction\":null", "\"transaction\":\"AQID\"")
+        assertNotEquals(LIVE_ULTRA_ORDER_JSON, unnamed)
+        assertTrue(runCatching { client(unnamed).getUltraOrder(request) }.exceptionOrNull() is JupiterApiException)
+        // A price without a transaction is harmless.
+        assertFalse(client(LIVE_ULTRA_ORDER_JSON).getUltraOrder(request).hasSignableTransaction)
+    }
+
+    @Test
+    fun `HTTP errors keep Jupiter's code and signature`() = runTest {
+        suspend fun error(body: String) = runCatching {
+            JupiterClient.keyless(fakeTransport(onPost = { _, _, _ -> HttpResult(500, body) }))
+                .executeUltraOrder(UltraExecuteRequest("AQID", "req"))
+        }.exceptionOrNull() as JupiterApiException
+
+        val known = error("""{"code":-1001,"signature":"sig","error":"unknown"}""")
+        assertEquals(-1001, known.errorCode)
+        assertEquals("sig", known.signature)
+        for (body in listOf("", "<html>", "[]", """{"error":{"nested":1},"code":"x","signature":""}""")) {
+            assertNull(error(body).errorCode)
+            assertNull(error(body).signature)
+        }
+    }
+
+    @Test
     fun `managed swaps use Swap v2, Shield and Holdings stay on v1`() = runTest {
         val urls = mutableListOf<String>()
         val client = JupiterClient.keyless(

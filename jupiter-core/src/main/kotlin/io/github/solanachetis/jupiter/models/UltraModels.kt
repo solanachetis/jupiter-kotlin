@@ -123,9 +123,27 @@ data class UltraExecuteRequest(
     }
 }
 
-private const val CODE_MISSING_ORDER = -1
-private const val CODE_UNKNOWN_AGGREGATOR = -1001
-private const val CODE_UNKNOWN_RFQ = -2001
+/**
+ * What the `code` of a failed `/execute` really proves. Before telling users that a swap failed, and that
+ * they may try again, be sure that it cannot have gone through: otherwise they could pay twice.
+ *
+ * See https://developers.jup.ag/docs/swap/order-and-execute.md
+ */
+object JupiterExecuteCodes {
+    /** The transaction reached the chain and failed there (e.g. 6001, slippage exceeded). Always final. */
+    fun failedOnChain(code: Int?): Boolean = code != null && code > 0
+
+    /**
+     * Jupiter refused the request, so THIS request sent nothing. Final only for the first request of an
+     * order: about a repeated one, it says nothing of what the first did.
+     *
+     * "Failed to land" (-1000, -2000), "unknown" (-1001, -2001) and undocumented codes are left out.
+     */
+    fun refused(code: Int?): Boolean = code in REFUSALS
+
+    // Missing order, invalid or unsigned transaction, invalid block height, expired, rejected.
+    private val REFUSALS = setOf<Int?>(-1, -2, -3, -1002, -1003, -1004, -1005, -2002, -2003, -2004)
+}
 
 /**
  * Response from `POST /swap/v2/execute`.
@@ -149,17 +167,12 @@ data class UltraExecuteResponse(
     val isSuccess: Boolean
         get() = status.equals("Success", ignoreCase = true) && !signature.isNullOrBlank()
 
-    /** True only when Jupiter explicitly reports a failure. Any other status is inconclusive. */
+    /**
+     * True when Jupiter answers "Failed". This alone does NOT prove that the swap did not go through:
+     * check [code] with [JupiterExecuteCodes] before letting the user try again.
+     */
     val isFailed: Boolean
         get() = status.equals("Failed", ignoreCase = true)
-
-    /** True when Jupiter says "Failed" but does not know why: the swap may still have gone through. */
-    val isUnknownError: Boolean
-        get() = code == CODE_UNKNOWN_AGGREGATOR || code == CODE_UNKNOWN_RFQ
-
-    /** True when Jupiter no longer knows this order. On a repeated request, that proves nothing. */
-    val isMissingOrder: Boolean
-        get() = code == CODE_MISSING_ORDER
 }
 
 @Serializable
