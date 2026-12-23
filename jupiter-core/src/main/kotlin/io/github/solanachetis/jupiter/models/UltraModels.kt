@@ -59,7 +59,8 @@ data class SwapInfo(
 @Serializable
 data class RoutePlanStep(
     val swapInfo: SwapInfo,
-    val percent: Int = 100,
+    /** Share of the input sent through this step. Fractional on split routes (e.g. 70.82). */
+    val percent: Double? = null,
     val bps: Int? = null,
     val usdValue: Double? = null
 )
@@ -136,6 +137,10 @@ data class UltraExecuteResponse(
 ) {
     val isSuccess: Boolean
         get() = status.equals("Success", ignoreCase = true) && !signature.isNullOrBlank()
+
+    /** True only when Jupiter explicitly reports a failure. Any other status is inconclusive. */
+    val isFailed: Boolean
+        get() = status.equals("Failed", ignoreCase = true)
 }
 
 @Serializable
@@ -156,6 +161,9 @@ data class ShieldWarning(
 data class ShieldResponse(
     val warnings: Map<String, List<ShieldWarning>> = emptyMap()
 ) {
+    /** False when Shield returned nothing about [mint], which must not be read as "safe". */
+    fun isChecked(mint: String): Boolean = mint in warnings
+
     fun warningsFor(mint: String): List<ShieldWarning> = warnings[mint].orEmpty()
 
     fun hasCriticalWarnings(mint: String): Boolean = warningsFor(mint).any { it.isCritical }

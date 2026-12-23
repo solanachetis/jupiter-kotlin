@@ -93,7 +93,7 @@ class JupiterClientTest {
                 HttpResult(200, """{"swapTransaction":"AQIDBA==","lastValidBlockHeight":485062000}""")
             }
         )
-        val client = JupiterClient.lite(transport)
+        val client = JupiterClient.keyless(transport)
 
         val quote = client.getSwapQuote(
             SwapQuoteRequest(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT, 100_000_000L, slippageBps = 50)
@@ -127,5 +127,66 @@ class JupiterClientTest {
         assertEquals(429, ex.httpStatus)
         assertTrue(ex.message!!.contains("Rate limit exceeded"))
         assertFalse(ex.message!!.contains(secretKey), "Exception message must never leak x-api-key")
+    }
+
+    private val orderRequest = UltraOrderRequest(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT, 100_000_000L)
+    private val quoteRequest = SwapQuoteRequest(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT, 100_000_000L)
+
+    @Test
+    fun `parses split routes with fractional percentages`() = runTest {
+        // Shape captured from a live split route: percent 70.82, bps 7082.
+        val split = LIVE_ULTRA_ORDER_JSON.replace("\"percent\":100,\"bps\":10000", "\"percent\":70.82,\"bps\":7082")
+        assertNotEquals(LIVE_ULTRA_ORDER_JSON, split)
+        val order = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, split) })).getUltraOrder(orderRequest)
+        assertEquals(70.82, order.routePlan.single().percent)
+    }
+
+    @Test
+    fun `rejects orders and quotes that do not match the request`() = runTest {
+        val otherMint = JupiterConstants.JUP_MINT
+        val wrongOrders = listOf(
+            LIVE_ULTRA_ORDER_JSON.replace("\"outputMint\":\"${JupiterConstants.USDC_MINT}\",\"router\"", "\"outputMint\":\"$otherMint\",\"router\""),
+            LIVE_ULTRA_ORDER_JSON.replace("{\"swapType\":\"aggregator\",\"inAmount\":\"100000000\"", "{\"swapType\":\"aggregator\",\"inAmount\":\"900000000\"")
+        )
+        for (json in wrongOrders) {
+            assertNotEquals(LIVE_ULTRA_ORDER_JSON, json)
+            val client = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
+            assertTrue(runCatching { client.getUltraOrder(orderRequest) }.exceptionOrNull() is JupiterApiException)
+        }
+
+        val wrongQuotes = listOf(
+            LIVE_SWAP_QUOTE_JSON.replace("\"slippageBps\":50", "\"slippageBps\":5000"),
+            LIVE_SWAP_QUOTE_JSON.replace("\"swapMode\":\"ExactIn\"", "\"swapMode\":\"ExactOut\"")
+        )
+        for (json in wrongQuotes) {
+            assertNotEquals(LIVE_SWAP_QUOTE_JSON, json)
+            val client = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
+            assertTrue(runCatching { client.getSwapQuote(quoteRequest) }.exceptionOrNull() is JupiterApiException)
+        }
+    }
+
+    @Test
+    fun `rejects an order prepared for another taker`() = runTest {
+        val json = LIVE_ULTRA_ORDER_JSON.replace("\"taker\":null", "\"taker\":\"${JupiterConstants.JUP_MINT}\"")
+        val client = JupiterClient.keyless(fakeTransport(onGet = { _, _ -> HttpResult(200, json) }))
+        val request = orderRequest.copy(taker = "Cs3ZAwhgDGYSNFNssLLJDU1TNQYR6se9V1fovCiSt1iP")
+        assertTrue(runCatching { client.getUltraOrder(request) }.exceptionOrNull() is JupiterApiException)
+    }
+
+    @Test
+    fun `Shield distinguishes a clean mint from an unchecked one`() {
+        val shield = ShieldResponse(mapOf(JupiterConstants.SOL_MINT to emptyList()))
+        assertTrue(shield.isChecked(JupiterConstants.SOL_MINT))
+        assertFalse(shield.isChecked(JupiterConstants.USDC_MINT))
+    }
+
+    @Test
+    fun `keyless client uses the current Jupiter host without a key`() = runTest {
+        var url = ""
+        var headers: Map<String, String> = emptyMap()
+        val client = JupiterClient.keyless(fakeTransport(onGet = { u, h -> url = u; headers = h; HttpResult(200, LIVE_SHIELD_JSON) }))
+        client.getShield(listOf(JupiterConstants.SOL_MINT))
+        assertTrue(url.startsWith("https://api.jup.ag/"))
+        assertFalse(headers.containsKey("x-api-key"))
     }
 }

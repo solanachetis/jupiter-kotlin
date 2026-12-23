@@ -49,31 +49,31 @@ class KtorJupiterHttpTransport(
 ) : JupiterHttpTransport, Closeable {
 
     override suspend fun get(url: String, headers: Map<String, String>): HttpResult {
-        val response = try {
-            httpClient.get(url) {
+        return try {
+            val response = httpClient.get(url) {
                 headers.forEach { (k, v) -> header(k, v) }
             }
+            HttpResult(statusCode = response.status.value, body = response.bodyAsText())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             throw JupiterApiException("Network error on GET $url: ${e.message}", cause = e)
         }
-        return HttpResult(statusCode = response.status.value, body = response.bodyAsText())
     }
 
     override suspend fun postJson(url: String, body: String, headers: Map<String, String>): HttpResult {
-        val response = try {
-            httpClient.post(url) {
+        return try {
+            val response = httpClient.post(url) {
                 contentType(ContentType.Application.Json)
                 headers.forEach { (k, v) -> header(k, v) }
                 setBody(body)
             }
+            HttpResult(statusCode = response.status.value, body = response.bodyAsText())
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             throw JupiterApiException("Network error on POST $url: ${e.message}", cause = e)
         }
-        return HttpResult(statusCode = response.status.value, body = response.bodyAsText())
     }
 
     override fun close() {

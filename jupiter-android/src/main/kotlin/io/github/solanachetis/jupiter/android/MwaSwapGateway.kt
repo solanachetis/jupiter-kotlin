@@ -7,6 +7,9 @@ import com.solana.mobilewalletadapter.clientlib.ConnectionIdentity
 import com.solana.mobilewalletadapter.clientlib.MobileWalletAdapter
 import com.solana.mobilewalletadapter.clientlib.Solana
 import com.solana.mobilewalletadapter.clientlib.TransactionResult
+import com.solana.mobilewalletadapter.clientlib.protocol.JsonRpc20Client
+import com.solana.mobilewalletadapter.clientlib.protocol.MobileWalletAdapterClient
+import com.solana.mobilewalletadapter.common.ProtocolContract
 import io.github.solanachetis.jupiter.JupiterValidation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,7 +27,39 @@ sealed class MwaSendResult {
     data class NoWalletFound(val message: String) : MwaSendResult()
     data class Cancelled(val reason: String) : MwaSendResult()
     data class Failed(val reason: String, val cause: Throwable? = null) : MwaSendResult()
+
+    /** The wallet received the request, but it is not known whether it broadcast the transaction. */
+    data class Unknown(val reason: String, val cause: Throwable? = null) : MwaSendResult()
 }
+
+/** True when the wallet itself answered that the user declined to sign. */
+private fun Throwable?.isDeclinedByUser(): Boolean =
+    this is JsonRpc20Client.JsonRpc20RemoteException && code == ProtocolContract.ERROR_NOT_SIGNED
+
+private fun isCancellation(message: String, cause: Throwable?): Boolean =
+    cause is CancellationException || cause.isDeclinedByUser() || message.contains("cancel", ignoreCase = true)
+
+/**
+ * Classifies a failed `signAndSendTransactions`. Once the wallet has the request, only an explicit
+ * refusal from the wallet proves that nothing was sent.
+ */
+internal fun classifySendFailure(requestSent: Boolean, message: String, cause: Throwable?): MwaSendResult = when {
+    cause.isDeclinedByUser() -> MwaSendResult.Cancelled(message)
+    requestSent && !cause.isExplicitRefusal() -> MwaSendResult.Unknown(message, cause)
+    isCancellation(message, cause) -> MwaSendResult.Cancelled(message)
+    else -> MwaSendResult.Failed(message, cause)
+}
+
+private fun Throwable?.isExplicitRefusal(): Boolean =
+    this is MobileWalletAdapterClient.InvalidPayloadsException ||
+        (this is JsonRpc20Client.JsonRpc20RemoteException && code in EXPLICIT_REFUSAL_CODES)
+
+private val EXPLICIT_REFUSAL_CODES = setOf(
+    ProtocolContract.ERROR_AUTHORIZATION_FAILED,
+    ProtocolContract.ERROR_INVALID_PAYLOADS,
+    ProtocolContract.ERROR_NOT_SIGNED,
+    ProtocolContract.ERROR_TOO_MANY_PAYLOADS
+)
 
 /**
  * Testable abstraction over Mobile Wallet Adapter 2.0 transaction signing & broadcasting.
@@ -89,9 +124,7 @@ class RealMwaSwapGateway(
                 is TransactionResult.NoWalletFound -> MwaSignResult.NoWalletFound(result.message)
                 is TransactionResult.Failure -> {
                     val msg = result.message
-                    if (result.e is java.util.concurrent.CancellationException ||
-                        msg.contains("cancel", ignoreCase = true)
-                    ) {
+                    if (isCancellation(msg, result.e)) {
                         MwaSignResult.Cancelled(msg)
                     } else {
                         MwaSignResult.Failed(msg, result.e)
@@ -113,33 +146,26 @@ class RealMwaSwapGateway(
         val activitySender = sender
             ?: return MwaSendResult.Failed("ActivityResultSender is required for RealMwaSwapGateway")
 
+        var requestSent = false
         return try {
             val result = adapter.transact(activitySender) {
+                requestSent = true
                 signAndSendTransactions(arrayOf(unsignedTxBytes))
             }
             when (result) {
                 is TransactionResult.Success -> {
                     val sigBytes = result.payload.signatures.firstOrNull()
-                        ?: return MwaSendResult.Failed("Wallet returned no transaction signature")
+                        ?: return MwaSendResult.Unknown("Wallet returned no transaction signature")
                     MwaSendResult.Sent(JupiterValidation.encodeBase58(sigBytes))
                 }
                 is TransactionResult.NoWalletFound -> MwaSendResult.NoWalletFound(result.message)
-                is TransactionResult.Failure -> {
-                    val msg = result.message
-                    if (result.e is java.util.concurrent.CancellationException ||
-                        msg.contains("cancel", ignoreCase = true)
-                    ) {
-                        MwaSendResult.Cancelled(msg)
-                    } else {
-                        MwaSendResult.Failed(msg, result.e)
-                    }
-                }
+                is TransactionResult.Failure -> classifySendFailure(requestSent, result.message, result.e)
             }
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
-            MwaSendResult.Cancelled(e.message ?: "Wallet transaction cancelled by user")
+            classifySendFailure(requestSent, e.message ?: "Wallet transaction cancelled by user", e)
         } catch (e: Exception) {
-            MwaSendResult.Failed(e.message ?: "Unexpected MWA sign-and-send error", e)
+            classifySendFailure(requestSent, e.message ?: "Unexpected MWA sign-and-send error", e)
         }
     }
 }

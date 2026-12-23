@@ -9,13 +9,16 @@ import io.github.solanachetis.jupiter.JupiterClient
 import io.github.solanachetis.jupiter.models.*
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * High-level Android / Solana Seeker swap client combining [JupiterClient] with
@@ -24,6 +27,8 @@ import java.util.Base64
  * Supports both:
  * - [swapViaUltra]: Jupiter Ultra `/order` + wallet `signTransactions` + `/execute` (managed landing)
  * - [swapViaMwaSend]: Jupiter Swap v1 `/quote` + `/swap` + MWA 2.0 `signAndSendTransactions`
+ *
+ * Only one swap runs at a time per client: a second call returns [JupiterSwapOutcome.AlreadyInProgress].
  */
 class JupiterAndroidClient(
     val jupiter: JupiterClient,
@@ -33,11 +38,13 @@ class JupiterAndroidClient(
     private val _state = MutableStateFlow<JupiterSwapState>(JupiterSwapState.Idle)
     val state: StateFlow<JupiterSwapState> = _state.asStateFlow()
 
+    private val swapInProgress = AtomicBoolean(false)
+
     constructor(
         identityUri: Uri,
         iconUri: Uri,
         identityName: String,
-        jupiter: JupiterClient = JupiterClient.lite(),
+        jupiter: JupiterClient = JupiterClient.keyless(),
         blockchain: Blockchain = Solana.Mainnet
     ) : this(
         jupiter = jupiter,
@@ -49,6 +56,11 @@ class JupiterAndroidClient(
         )
     )
 
+    /**
+     * Swaps through Jupiter Ultra. [JupiterSwapOutcome.Success] means Jupiter reported the swap as
+     * successful. If the connection drops after the signed transaction was submitted, the same
+     * request is sent again to read its status, which never creates a second swap.
+     */
     suspend fun swapViaUltra(
         sender: ActivityResultSender,
         request: UltraOrderRequest,
@@ -74,94 +86,135 @@ class JupiterAndroidClient(
             "UltraOrderRequest.taker is required to execute a swap"
         }
 
-        return runWithStateSafety {
-            val shield = checkShieldIfEnabled(
-                mints = listOf(request.inputMint, request.outputMint),
-                policy = shieldPolicy
-            )
-            if (shield.blocked) {
-                _state.value = JupiterSwapState.Idle
-                return@runWithStateSafety JupiterSwapOutcome.BlockedByShield(shield.warnings)
-            }
+        return runSwap { progress ->
+            val shield = checkShield(listOf(request.inputMint, request.outputMint), shieldPolicy)
+            shield.blockedOutcome?.let { return@runSwap idle(it) }
 
             _state.value = JupiterSwapState.FetchingOrder
             val order = jupiter.getUltraOrder(request)
 
             val txBase64 = order.transaction
             if (txBase64.isNullOrBlank()) {
-                return@runWithStateSafety fail("Jupiter /ultra/v1/order returned no transaction to sign")
+                return@runSwap fail("Jupiter /ultra/v1/order returned no transaction to sign")
             }
+            val unsignedBytes = decodeTransaction(txBase64)
+                ?: return@runSwap fail("Jupiter returned invalid Base64 transaction bytes")
 
-            val unsignedBytes = runCatching { Base64.getDecoder().decode(txBase64) }.getOrNull()
-                ?: return@runWithStateSafety fail("Jupiter returned invalid Base64 transaction bytes")
-
-            if (onReviewTransaction != null) {
-                _state.value = JupiterSwapState.AwaitingReview
-                val approved = onReviewTransaction(
-                    SwapReviewContext(
-                        inputMint = order.inputMint,
-                        outputMint = order.outputMint,
-                        inAmount = order.inAmount,
-                        outAmount = order.outAmount,
-                        unsignedTransactionBase64 = txBase64,
-                        shieldWarnings = shield.warnings
-                    )
+            val approved = review(
+                onReviewTransaction,
+                SwapReviewContext(
+                    inputMint = order.inputMint,
+                    outputMint = order.outputMint,
+                    inAmount = order.inAmount,
+                    outAmount = order.outAmount,
+                    unsignedTransactionBase64 = txBase64,
+                    shieldWarnings = shield.warnings,
+                    otherAmountThreshold = order.otherAmountThreshold,
+                    swapMode = order.swapMode,
+                    slippageBps = order.slippageBps,
+                    priceImpactPct = order.priceImpactPct,
+                    feeBps = order.feeBps,
+                    feeMint = order.feeMint,
+                    signatureFeeLamports = order.signatureFeeLamports,
+                    prioritizationFeeLamports = order.prioritizationFeeLamports,
+                    rentFeeLamports = order.rentFeeLamports,
+                    gasless = order.gasless
                 )
-                if (!approved) {
-                    _state.value = JupiterSwapState.Idle
-                    return@runWithStateSafety JupiterSwapOutcome.RejectedInReview
-                }
-            }
+            )
+            if (!approved) return@runSwap idle(JupiterSwapOutcome.RejectedInReview)
 
             _state.value = JupiterSwapState.AwaitingWalletSignature
+            // Nothing is broadcast until /execute, so a timeout here is a plain cancellation.
             val signResult = try {
-                withTimeout(timeoutMs) {
-                    gateway.signTransaction(sender, unsignedBytes)
-                }
+                withTimeout(timeoutMs) { gateway.signTransaction(sender, unsignedBytes) }
             } catch (_: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
-                _state.value = JupiterSwapState.Idle
-                return@runWithStateSafety JupiterSwapOutcome.Cancelled("Wallet signing timed out after ${timeoutMs}ms")
+                return@runSwap idle(JupiterSwapOutcome.Cancelled("Wallet signing timed out after ${timeoutMs}ms"))
             }
 
             val signedBytes = when (signResult) {
                 is MwaSignResult.Signed -> signResult.signedTransactionBytes
-                is MwaSignResult.NoWalletFound -> {
-                    _state.value = JupiterSwapState.Idle
-                    return@runWithStateSafety JupiterSwapOutcome.NoWalletFound(signResult.message)
-                }
-                is MwaSignResult.Cancelled -> {
-                    _state.value = JupiterSwapState.Idle
-                    return@runWithStateSafety JupiterSwapOutcome.Cancelled(signResult.reason)
-                }
-                is MwaSignResult.Failed -> return@runWithStateSafety fail(signResult.reason, signResult.cause)
+                is MwaSignResult.NoWalletFound ->
+                    return@runSwap idle(JupiterSwapOutcome.NoWalletFound(signResult.message))
+                is MwaSignResult.Cancelled ->
+                    return@runSwap idle(JupiterSwapOutcome.Cancelled(signResult.reason))
+                is MwaSignResult.Failed -> return@runSwap fail(signResult.reason, signResult.cause)
             }
 
             _state.value = JupiterSwapState.Executing
-            val signedBase64 = Base64.getEncoder().encodeToString(signedBytes)
-            val exec = jupiter.executeUltraOrder(
+            progress.mayHaveBeenSent = true
+            executeUntilFinal(
+                order,
                 UltraExecuteRequest(
-                    signedTransaction = signedBase64,
+                    signedTransaction = Base64.getEncoder().encodeToString(signedBytes),
                     requestId = order.requestId
                 )
-            )
-
-            val signature = exec.signature
-            if (!exec.isSuccess || signature.isNullOrBlank()) {
-                val reason = exec.error ?: "Jupiter Ultra execution failed (status=${exec.status}, code=${exec.code})"
-                return@runWithStateSafety fail(reason)
-            }
-
-            _state.value = JupiterSwapState.Completed(signature)
-            JupiterSwapOutcome.Success(
-                signature = signature,
-                inAmount = exec.inputAmountResult ?: order.inAmount,
-                outAmount = exec.outputAmountResult ?: order.outAmount,
-                executeResponse = exec
             )
         }
     }
 
+    /**
+     * Submits the signed order and, when the answer is lost or inconclusive, repeats the exact same
+     * request. Jupiter documents this as the way to poll a swap's status, for up to two minutes.
+     */
+    private suspend fun executeUntilFinal(
+        order: UltraOrderResponse,
+        request: UltraExecuteRequest
+    ): JupiterSwapOutcome {
+        var lastProblem = "no answer from Jupiter"
+        var signature: String? = null
+
+        val final = withTimeoutOrNull(EXECUTE_STATUS_WINDOW_MS) {
+            var result: JupiterSwapOutcome? = null
+            var firstAttempt = true
+            while (result == null) {
+                try {
+                    val exec = jupiter.executeUltraOrder(request)
+                    signature = exec.signature?.takeIf { it.isNotBlank() } ?: signature
+                    if (exec.isSuccess) {
+                        val landed = exec.signature.orEmpty()
+                        _state.value = JupiterSwapState.Completed(landed)
+                        result = JupiterSwapOutcome.Success(
+                            signature = landed,
+                            inAmount = exec.inputAmountResult ?: order.inAmount,
+                            outAmount = exec.outputAmountResult ?: order.outAmount,
+                            executeResponse = exec
+                        )
+                    } else if (exec.isFailed) {
+                        result = fail(
+                            exec.error ?: "Jupiter Ultra execution failed (status=${exec.status}, code=${exec.code})"
+                        )
+                    } else {
+                        lastProblem = "inconclusive status '${exec.status}' (code=${exec.code})"
+                    }
+                } catch (e: JupiterApiException) {
+                    // A refusal of the very first submission means nothing was broadcast.
+                    if (firstAttempt && e.isDefinitiveRejection()) {
+                        result = fail(e.message ?: "Jupiter refused the transaction", e)
+                    } else {
+                        lastProblem = e.message ?: lastProblem
+                    }
+                }
+                firstAttempt = false
+                if (result == null) delay(EXECUTE_RETRY_DELAY_MS)
+            }
+            result
+        }
+
+        return final ?: unknown("Could not confirm the swap: $lastProblem", signature)
+    }
+
+    private fun JupiterApiException.isDefinitiveRejection(): Boolean {
+        val status = httpStatus ?: return false
+        return status in 400..499 && status != 408 && status != 429
+    }
+
+    /**
+     * Swaps through Swap v1, letting the wallet sign and broadcast the transaction.
+     *
+     * Returns [JupiterSwapOutcome.Submitted], not `Success`: the wallet only reports that it sent the
+     * transaction. Confirm the signature with your RPC before treating the swap as done.
+     */
     suspend fun swapViaMwaSend(
         sender: ActivityResultSender,
         quoteRequest: SwapQuoteRequest,
@@ -185,112 +238,129 @@ class JupiterAndroidClient(
         shieldPolicy: ShieldGuardPolicy = ShieldGuardPolicy.BLOCK_CRITICAL,
         onReviewTransaction: (suspend (SwapReviewContext) -> Boolean)? = null,
         timeoutMs: Long = DEFAULT_WALLET_TIMEOUT_MS
-    ): JupiterSwapOutcome {
-        return runWithStateSafety {
-            val shield = checkShieldIfEnabled(
-                mints = listOf(quoteRequest.inputMint, quoteRequest.outputMint),
-                policy = shieldPolicy
+    ): JupiterSwapOutcome = runSwap { progress ->
+        val shield = checkShield(listOf(quoteRequest.inputMint, quoteRequest.outputMint), shieldPolicy)
+        shield.blockedOutcome?.let { return@runSwap idle(it) }
+
+        _state.value = JupiterSwapState.FetchingOrder
+        val quote = jupiter.getSwapQuote(quoteRequest)
+        val swapTx = jupiter.buildSwapTransaction(
+            SwapTransactionRequest(userPublicKey = userPublicKey, quoteResponse = quote)
+        )
+        val unsignedBytes = decodeTransaction(swapTx.swapTransaction)
+            ?: return@runSwap fail("Jupiter returned invalid Base64 swapTransaction")
+
+        val approved = review(
+            onReviewTransaction,
+            SwapReviewContext(
+                inputMint = quote.inputMint,
+                outputMint = quote.outputMint,
+                inAmount = quote.inAmount,
+                outAmount = quote.outAmount,
+                unsignedTransactionBase64 = swapTx.swapTransaction,
+                shieldWarnings = shield.warnings,
+                otherAmountThreshold = quote.otherAmountThreshold,
+                swapMode = quote.swapMode,
+                slippageBps = quote.slippageBps,
+                priceImpactPct = quote.priceImpactPct,
+                feeBps = quoteRequest.platformFeeBps,
+                prioritizationFeeLamports = swapTx.prioritizationFeeLamports
             )
-            if (shield.blocked) {
-                _state.value = JupiterSwapState.Idle
-                return@runWithStateSafety JupiterSwapOutcome.BlockedByShield(shield.warnings)
-            }
+        )
+        if (!approved) return@runSwap idle(JupiterSwapOutcome.RejectedInReview)
 
-            _state.value = JupiterSwapState.FetchingOrder
-            val quote = jupiter.getSwapQuote(quoteRequest)
-            val swapTx = jupiter.buildSwapTransaction(
-                SwapTransactionRequest(
-                    userPublicKey = userPublicKey,
-                    quoteResponse = quote
+        _state.value = JupiterSwapState.AwaitingWalletSignature
+        progress.mayHaveBeenSent = true
+        val sendResult = try {
+            withTimeout(timeoutMs) { gateway.signAndSendTransaction(sender, unsignedBytes) }
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            // The wallet may already have broadcast the transaction, or still be able to.
+            return@runSwap unknown("The wallet did not answer within ${timeoutMs}ms")
+        }
+
+        when (sendResult) {
+            is MwaSendResult.Sent -> {
+                _state.value = JupiterSwapState.Submitted(sendResult.signatureBase58)
+                JupiterSwapOutcome.Submitted(
+                    signature = sendResult.signatureBase58,
+                    inAmount = quote.inAmount,
+                    outAmount = quote.outAmount
                 )
-            )
-
-            val unsignedBytes = runCatching { Base64.getDecoder().decode(swapTx.swapTransaction) }.getOrNull()
-                ?: return@runWithStateSafety fail("Jupiter returned invalid Base64 swapTransaction")
-
-            if (onReviewTransaction != null) {
-                _state.value = JupiterSwapState.AwaitingReview
-                val approved = onReviewTransaction(
-                    SwapReviewContext(
-                        inputMint = quote.inputMint,
-                        outputMint = quote.outputMint,
-                        inAmount = quote.inAmount,
-                        outAmount = quote.outAmount,
-                        unsignedTransactionBase64 = swapTx.swapTransaction,
-                        shieldWarnings = shield.warnings
-                    )
-                )
-                if (!approved) {
-                    _state.value = JupiterSwapState.Idle
-                    return@runWithStateSafety JupiterSwapOutcome.RejectedInReview
-                }
             }
-
-            _state.value = JupiterSwapState.AwaitingWalletSignature
-            val sendResult = try {
-                withTimeout(timeoutMs) {
-                    gateway.signAndSendTransaction(sender, unsignedBytes)
-                }
-            } catch (_: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                _state.value = JupiterSwapState.Idle
-                return@runWithStateSafety JupiterSwapOutcome.Cancelled("Wallet sign-and-send timed out after ${timeoutMs}ms")
-            }
-
-            when (sendResult) {
-                is MwaSendResult.Sent -> {
-                    _state.value = JupiterSwapState.Completed(sendResult.signatureBase58)
-                    JupiterSwapOutcome.Success(
-                        signature = sendResult.signatureBase58,
-                        inAmount = quote.inAmount,
-                        outAmount = quote.outAmount
-                    )
-                }
-                is MwaSendResult.NoWalletFound -> {
-                    _state.value = JupiterSwapState.Idle
-                    JupiterSwapOutcome.NoWalletFound(sendResult.message)
-                }
-                is MwaSendResult.Cancelled -> {
-                    _state.value = JupiterSwapState.Idle
-                    JupiterSwapOutcome.Cancelled(sendResult.reason)
-                }
-                is MwaSendResult.Failed -> fail(sendResult.reason, sendResult.cause)
-            }
+            is MwaSendResult.NoWalletFound -> idle(JupiterSwapOutcome.NoWalletFound(sendResult.message))
+            is MwaSendResult.Cancelled -> idle(JupiterSwapOutcome.Cancelled(sendResult.reason))
+            is MwaSendResult.Failed -> fail(sendResult.reason, sendResult.cause)
+            is MwaSendResult.Unknown -> unknown(sendResult.reason)
         }
     }
 
-    private data class ShieldCheck(
-        val blocked: Boolean,
+    private class SwapProgress {
+        /** Once true, an interruption can no longer be reported as "nothing happened". */
+        var mayHaveBeenSent = false
+    }
+
+    private class ShieldCheck(
+        val blockedOutcome: JupiterSwapOutcome.BlockedByShield?,
         val warnings: Map<String, List<ShieldWarning>>
     )
 
-    private suspend fun checkShieldIfEnabled(
-        mints: List<String>,
-        policy: ShieldGuardPolicy
-    ): ShieldCheck {
-        if (policy == ShieldGuardPolicy.NONE) {
-            return ShieldCheck(blocked = false, warnings = emptyMap())
-        }
+    private suspend fun checkShield(mints: List<String>, policy: ShieldGuardPolicy): ShieldCheck {
+        if (policy == ShieldGuardPolicy.NONE) return ShieldCheck(blockedOutcome = null, warnings = emptyMap())
+
         _state.value = JupiterSwapState.CheckingShield
         val shield = jupiter.getShield(mints)
-        val blocked = when (policy) {
-            ShieldGuardPolicy.NONE -> false
-            ShieldGuardPolicy.BLOCK_CRITICAL -> mints.any { shield.hasCriticalWarnings(it) }
-            ShieldGuardPolicy.BLOCK_WARNINGS_AND_CRITICAL -> mints.any { shield.hasWarningsOrHigher(it) }
+        val unchecked = mints.map { it.trim() }.filterNot { shield.isChecked(it) }.toSet()
+        val risky = mints.map { it.trim() }.any {
+            if (policy == ShieldGuardPolicy.BLOCK_WARNINGS_AND_CRITICAL) {
+                shield.hasWarningsOrHigher(it)
+            } else {
+                shield.hasCriticalWarnings(it)
+            }
         }
-        return ShieldCheck(blocked = blocked, warnings = shield.warnings)
+        val blocked = if (risky || unchecked.isNotEmpty()) {
+            JupiterSwapOutcome.BlockedByShield(shield.warnings, unchecked)
+        } else {
+            null
+        }
+        return ShieldCheck(blocked, shield.warnings)
     }
 
-    private suspend inline fun runWithStateSafety(block: () -> JupiterSwapOutcome): JupiterSwapOutcome {
+    private suspend fun review(
+        hook: (suspend (SwapReviewContext) -> Boolean)?,
+        context: SwapReviewContext
+    ): Boolean {
+        if (hook == null) return true
+        _state.value = JupiterSwapState.AwaitingReview
+        return hook(context)
+    }
+
+    private fun decodeTransaction(base64: String): ByteArray? =
+        runCatching { Base64.getDecoder().decode(base64) }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+    private suspend fun runSwap(block: suspend (SwapProgress) -> JupiterSwapOutcome): JupiterSwapOutcome {
+        if (!swapInProgress.compareAndSet(false, true)) return JupiterSwapOutcome.AlreadyInProgress
+        val progress = SwapProgress()
         return try {
-            block()
+            block(progress)
         } catch (e: JupiterApiException) {
             fail(e.message ?: "Jupiter API error", e)
         } catch (e: Throwable) {
             // Includes external coroutine cancellation (e.g. screen closed): never stay stuck mid-swap.
-            _state.value = JupiterSwapState.Idle
+            if (progress.mayHaveBeenSent) {
+                unknown("The swap was interrupted after it may have been sent")
+            } else {
+                _state.value = JupiterSwapState.Idle
+            }
             throw e
+        } finally {
+            swapInProgress.set(false)
         }
+    }
+
+    private fun idle(outcome: JupiterSwapOutcome): JupiterSwapOutcome {
+        _state.value = JupiterSwapState.Idle
+        return outcome
     }
 
     private fun fail(reason: String, cause: Throwable? = null): JupiterSwapOutcome.Failure {
@@ -298,8 +368,14 @@ class JupiterAndroidClient(
         return JupiterSwapOutcome.Failure(reason, cause)
     }
 
+    private fun unknown(reason: String, signature: String? = null): JupiterSwapOutcome.Unknown {
+        _state.value = JupiterSwapState.Unknown(reason, signature)
+        return JupiterSwapOutcome.Unknown(reason, signature)
+    }
+
+    /** Returns to [JupiterSwapState.Idle]. Ignored while a swap is running. */
     fun resetState() {
-        _state.value = JupiterSwapState.Idle
+        if (!swapInProgress.get()) _state.value = JupiterSwapState.Idle
     }
 
     override fun close() {
@@ -308,5 +384,9 @@ class JupiterAndroidClient(
 
     companion object {
         const val DEFAULT_WALLET_TIMEOUT_MS = 60_000L
+
+        /** Stays under the two minutes during which Jupiter answers a repeated `/execute`. */
+        internal const val EXECUTE_STATUS_WINDOW_MS = 100_000L
+        internal const val EXECUTE_RETRY_DELAY_MS = 2_000L
     }
 }

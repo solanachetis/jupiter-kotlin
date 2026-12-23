@@ -6,7 +6,7 @@
 
 Typed Kotlin client for **Jupiter** (Ultra v1, Swap v1, Shield, Holdings, Price v3, and Tokens v2) on JVM and Android / **Solana Seeker**.
 
-- **`:jupiter-core`** — lightweight, strictly validated Kotlin client (`JVM 17+` and `Android API 26+`) with pluggable `JupiterHttpTransport` (Ktor CIO by default, or bring OkHttp/Retrofit) and support for both the free Lite tier (`lite-api.jup.ag`) and Pro tier (`api.jup.ag` with `x-api-key`).
+- **`:jupiter-core`** — lightweight, strictly validated Kotlin client (`JVM 17+` and `Android API 26+`) with pluggable `JupiterHttpTransport` (Ktor CIO by default, or bring OkHttp/Retrofit) and support for `api.jup.ag` both without a key (low rate limit) and with an `x-api-key`.
 - **`:jupiter-android`** — Mobile Wallet Adapter 2.0 / Seed Vault bridge supporting both **Jupiter Ultra** (`/order` → wallet sign → `/execute`) and **Swap v1 + MWA 2.0 `signAndSendTransactions`**, with optional **Shield pre-swap blocking**, a **pre-signature review hook** (plug in [`solana-explain`](https://github.com/solanachetis/solana-explain) or a custom dialog), defensive cancellation/timeout handling, and a Compose-ready `StateFlow`.
 
 **Unofficial.** A community library, not made or endorsed by Jupiter or Solana Mobile.
@@ -52,8 +52,8 @@ import io.github.solanachetis.jupiter.JupiterClient
 import io.github.solanachetis.jupiter.JupiterConstants
 import io.github.solanachetis.jupiter.models.UltraOrderRequest
 
-// Free tier (rate-limited, great for prototyping). Use JupiterClient.pro(apiKey) in production.
-val jupiter = JupiterClient.lite()
+// Free, without a key (low rate limit). Use JupiterClient.pro(apiKey) on your backend in production.
+val jupiter = JupiterClient.keyless()
 
 // 1. Check token safety warnings via Jupiter Shield
 val shield = jupiter.getShield(listOf(JupiterConstants.SOL_MINT, JupiterConstants.USDC_MINT))
@@ -91,10 +91,10 @@ val jupiterAndroid = JupiterAndroidClient(
     identityUri = Uri.parse("https://your-app.example"),
     iconUri = Uri.parse("favicon.ico"),
     identityName = "Your Seeker App",
-    jupiter = JupiterClient.lite()
+    jupiter = JupiterClient.keyless()
 )
 
-// Recommended MWA 2.0 path (Swap v1 + signAndSendTransactions) with Shield check & pre-sign review:
+// MWA 2.0 path (Swap v1 + signAndSendTransactions) with Shield check & pre-sign review:
 val outcome = jupiterAndroid.swapViaMwaSend(
     sender = activityResultSender,
     quoteRequest = SwapQuoteRequest(
@@ -112,7 +112,13 @@ val outcome = jupiterAndroid.swapViaMwaSend(
 )
 
 when (outcome) {
-    is JupiterSwapOutcome.Success -> println("Landed signature: ${outcome.signature}")
+    // Sent by the wallet, but it can still fail on-chain: confirm the signature with your RPC.
+    is JupiterSwapOutcome.Submitted -> println("Sent: ${outcome.signature}")
+    // Only returned by swapViaUltra, once Jupiter reports success.
+    is JupiterSwapOutcome.Success -> println("Done: ${outcome.signature}")
+    // It may have gone through. Never retry automatically: ask the user to check their wallet.
+    is JupiterSwapOutcome.Unknown -> println("Status unknown: ${outcome.reason}")
+    JupiterSwapOutcome.AlreadyInProgress -> println("A swap is already running")
     is JupiterSwapOutcome.BlockedByShield -> println("Blocked by Shield: ${outcome.warnings}")
     JupiterSwapOutcome.RejectedInReview -> println("Cancelled during review")
     is JupiterSwapOutcome.Cancelled -> println("Cancelled in wallet: ${outcome.reason}")
@@ -129,9 +135,12 @@ In Jetpack Compose, collect `jupiterAndroid.state.collectAsState()`.
 
 ## Security notes
 
-- **Do not embed a secret Jupiter Pro `x-api-key` inside an Android APK**: proxy requests through your own backend, or use `JupiterClient.lite()` for client-side prototyping.
+- **Do not embed a secret Jupiter Pro `x-api-key` inside an Android APK**: proxy requests through your own backend, or use `JupiterClient.keyless()`.
 - **Strict input validation**: all mint and wallet addresses are validated as 32-byte Base58 keys before building URLs, preventing query-parameter injection.
 - **Pre-sign protection**: `ShieldGuardPolicy.BLOCK_CRITICAL` is enabled by default on Android swaps, and `onReviewTransaction` lets you inspect the exact serialized transaction before opening the Seed Vault.
+- **No double payment**: `Unknown` means the swap may have gone through, so do not retry it automatically. Ultra repeats the same signed request to read its status, and only one swap runs at a time per client.
+- **Unchecked tokens are blocked**: if Shield returns nothing about a mint, the swap stops unless the policy is `NONE`.
+- **Responses must match the request**: mints, amount, slippage and taker are compared before signing. The transaction bytes are not decoded; use `onReviewTransaction` to inspect them.
 - **Exception hygiene**: `JupiterApiException` never includes your `x-api-key` header.
 
 ## Tests
@@ -141,7 +150,7 @@ In Jetpack Compose, collect `jupiterAndroid.state.collectAsState()`.
 gradle :jupiter-core:check
 gradle :jupiter-android:testDebugUnitTest
 
-# Optional live test against https://lite-api.jup.ag
+# Optional live test against https://api.jup.ag
 JUPITER_LIVE=1 gradle :jupiter-core:test --tests '*LiveTest'
 ```
 
