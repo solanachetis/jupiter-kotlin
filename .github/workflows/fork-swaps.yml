@@ -1,0 +1,63 @@
+name: Fake-money swaps
+
+# Complete swaps on a private copy of Solana: real Jupiter routes, fake money.
+# Run it by hand from the Actions tab, or automatically on pull requests.
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  swaps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SURFPOOL_VERSION: v1.11.0
+      SURFPOOL_SHA256: 6b680319a5567ca4df5cb0f8022e562fd9ea9a86b99d5012ba9b6b188bb07765
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Start a local copy of Solana (Surfpool)
+        run: |
+          mkdir -p "$RUNNER_TEMP/surfpool" && cd "$RUNNER_TEMP/surfpool"
+          curl -sSfL -o surfpool.tar.gz "https://github.com/solana-foundation/surfpool/releases/download/$SURFPOOL_VERSION/surfpool-linux-x64.tar.gz"
+          echo "$SURFPOOL_SHA256  surfpool.tar.gz" | sha256sum -c -
+          tar xzf surfpool.tar.gz
+          BIN=$(find . -type f -name surfpool | head -1)
+          chmod +x "$BIN"
+          nohup "$BIN" start --no-tui --no-deploy --no-studio --skip-blockhash-check > surfpool.log 2>&1 &
+          for i in $(seq 60); do
+            curl -sf -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"getSlot"}' http://127.0.0.1:8899 && exit 0
+            sleep 1
+          done
+          cat surfpool.log
+          exit 1
+
+      - name: Swap with fake money
+        env:
+          JUPITER_FORK_RPC: http://127.0.0.1:8899
+        run: gradle :jupiter-android:testDebugUnitTest --tests '*ForkSwapTest' --no-daemon --stacktrace
+
+      - name: Results
+        if: always()
+        run: |
+          { echo "### Fake-money swaps"; cat jupiter-android/build/fork-swaps.txt || echo "No swap completed"; } | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as E
+          for f in glob.glob('jupiter-android/build/test-results/testDebugUnitTest/*ForkSwap*.xml'):
+              for c in E.parse(f).getroot().iter('testcase'):
+                  bad = c.find('failure')
+                  print('FAILED' if bad is not None else 'skipped' if c.find('skipped') is not None else 'passed', c.get('name'), '' if bad is None else (bad.get('message') or '')[:900])
+          PY
+          echo "--- surfpool"; tail -60 "$RUNNER_TEMP/surfpool/surfpool.log"
