@@ -18,10 +18,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URI
-import java.net.http.HttpClient
-import java.net.http.HttpRequest
-import java.net.http.HttpResponse
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
@@ -196,7 +194,6 @@ class ForkSwapTest {
     /** Minimal JSON-RPC client. Refuses any host other than this machine. */
     private class LocalChain(url: String) {
         private val uri = URI(url).also { require(it.host == "127.0.0.1" || it.host == "localhost") { "Local RPC only" } }
-        private val http = HttpClient.newHttpClient()
 
         fun setLamports(address: String, lamports: Long) {
             call("surfnet_setAccount", buildJsonArray {
@@ -243,9 +240,12 @@ class ForkSwapTest {
                 put("method", method)
                 put("params", params)
             }
-            val request = HttpRequest.newBuilder(uri).header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build()
-            val answer = Json.parseToJsonElement(http.send(request, HttpResponse.BodyHandlers.ofString()).body()).jsonObject
+            val connection = uri.toURL().openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toString().toByteArray()) }
+            val answer = Json.parseToJsonElement(connection.inputStream.bufferedReader().readText()).jsonObject
             answer["error"]?.let { throw IllegalStateException("$method: $it") }
             return answer.getValue("result")
         }
