@@ -14,6 +14,7 @@ import io.github.solanachetis.jupiter.JupiterValidation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.util.concurrent.ExecutionException
 
 sealed class MwaSignResult {
     data class Signed(val signedTransactionBytes: ByteArray) : MwaSignResult()
@@ -32,23 +33,55 @@ sealed class MwaSendResult {
     data class Unknown(val reason: String, val cause: Throwable? = null) : MwaSendResult()
 }
 
+/**
+ * The Mobile Wallet Adapter client reports an error answered by the wallet as an [ExecutionException]
+ * with the misleading message "Failed establishing local association with wallet". The real answer is
+ * its cause.
+ */
+private fun Throwable?.walletError(): Throwable? {
+    var error = this
+    while (error is ExecutionException && error.cause != null) error = error.cause
+    return error
+}
+
+/** Prefers the wallet's own message over the generic one that wraps it. */
+private fun describe(message: String, cause: Throwable?, error: Throwable?): String =
+    if (error !== cause) error?.message ?: message else message
+
 /** True when the wallet itself answered that the user declined to sign. */
 private fun Throwable?.isDeclinedByUser(): Boolean =
     this is JsonRpc20Client.JsonRpc20RemoteException && code == ProtocolContract.ERROR_NOT_SIGNED
 
 private fun isCancellation(message: String, cause: Throwable?): Boolean =
-    cause is CancellationException || cause.isDeclinedByUser() || message.contains("cancel", ignoreCase = true)
+    cause is CancellationException || message.contains("cancel", ignoreCase = true)
 
 /**
  * Classifies a failed `signAndSendTransactions`. Once the wallet has the request, only an explicit
  * refusal from the wallet proves that nothing was sent.
  */
-internal fun classifySendFailure(requestSent: Boolean, message: String, cause: Throwable?): MwaSendResult = when {
-    cause.isDeclinedByUser() -> MwaSendResult.Cancelled(message)
-    requestSent && !cause.isExplicitRefusal() -> MwaSendResult.Unknown(message, cause)
-    isCancellation(message, cause) -> MwaSendResult.Cancelled(message)
-    else -> MwaSendResult.Failed(message, cause)
+internal fun classifySendFailure(requestSent: Boolean, message: String, cause: Throwable?): MwaSendResult {
+    val error = cause.walletError()
+    val reason = describe(message, cause, error)
+    return when {
+        error.isDeclinedByUser() -> MwaSendResult.Cancelled(DECLINED_MESSAGE)
+        requestSent && !error.isExplicitRefusal() -> MwaSendResult.Unknown(reason, cause)
+        isCancellation(message, error) -> MwaSendResult.Cancelled(reason)
+        else -> MwaSendResult.Failed(reason, cause)
+    }
 }
+
+/** Classifies a failed `signTransactions`. Signing alone never broadcasts anything. */
+internal fun classifySignFailure(message: String, cause: Throwable?): MwaSignResult {
+    val error = cause.walletError()
+    val reason = describe(message, cause, error)
+    return when {
+        error.isDeclinedByUser() -> MwaSignResult.Cancelled(DECLINED_MESSAGE)
+        isCancellation(message, error) -> MwaSignResult.Cancelled(reason)
+        else -> MwaSignResult.Failed(reason, cause)
+    }
+}
+
+private const val DECLINED_MESSAGE = "The user declined in the wallet"
 
 private fun Throwable?.isExplicitRefusal(): Boolean =
     this is MobileWalletAdapterClient.InvalidPayloadsException ||
@@ -122,14 +155,7 @@ class RealMwaSwapGateway(
                     MwaSignResult.Signed(signed)
                 }
                 is TransactionResult.NoWalletFound -> MwaSignResult.NoWalletFound(result.message)
-                is TransactionResult.Failure -> {
-                    val msg = result.message
-                    if (isCancellation(msg, result.e)) {
-                        MwaSignResult.Cancelled(msg)
-                    } else {
-                        MwaSignResult.Failed(msg, result.e)
-                    }
-                }
+                is TransactionResult.Failure -> classifySignFailure(result.message, result.e)
             }
         } catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
