@@ -7,5 +7,5 @@ plugins {
 
 allprojects {
     group = System.getenv("GROUP") ?: "com.github.solanachetis.jupiter-kotlin"
-    version = System.getenv("VERSION") ?: "0.1.1"
+    version = System.getenv("VERSION") ?: "0.2.0"
 }
