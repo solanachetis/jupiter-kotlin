@@ -12,7 +12,7 @@ import java.io.Closeable
  * Works on JVM 17+ backends and Android (API 26+).
  */
 class JupiterClient(
-    val baseUrl: String = JupiterConstants.LITE_BASE_URL,
+    val baseUrl: String = JupiterConstants.API_BASE_URL,
     private val apiKey: String? = null,
     private val transport: JupiterHttpTransport = KtorJupiterHttpTransport()
 ) : Closeable {
@@ -37,6 +37,9 @@ class JupiterClient(
     /**
      * Fetches a swap quote and (when [UltraOrderRequest.taker] is provided) a ready-to-sign
      * Base64 versioned transaction via `GET /ultra/v1/order`.
+     *
+     * Throws [JupiterApiException] if the order is for other mints, another amount or another taker
+     * than requested. The transaction bytes themselves are not decoded.
      */
     suspend fun getUltraOrder(request: UltraOrderRequest): UltraOrderResponse {
         val params = buildList {
@@ -62,6 +65,13 @@ class JupiterClient(
                 message = "Jupiter Ultra order error (${parsed.errorCode}): ${parsed.errorMessage}",
                 errorCode = parsed.errorCode
             )
+        }
+        val endpoint = "/ultra/v1/order"
+        requireSame(endpoint, "inputMint", request.inputMint.trim(), parsed.inputMint)
+        requireSame(endpoint, "outputMint", request.outputMint.trim(), parsed.outputMint)
+        requireSameAmount(endpoint, "inAmount", request.amount, parsed.inAmount)
+        if (request.taker != null && parsed.taker != null) {
+            requireSame(endpoint, "taker", request.taker.trim(), parsed.taker)
         }
         return parsed
     }
@@ -105,6 +115,9 @@ class JupiterClient(
 
     /**
      * Fetches a swap route quote via `GET /swap/v1/quote`.
+     *
+     * Throws [JupiterApiException] if the quote does not match the requested mints, amount,
+     * swap mode or slippage.
      */
     suspend fun getSwapQuote(request: SwapQuoteRequest): SwapQuoteResponse {
         val params = buildList {
@@ -137,6 +150,17 @@ class JupiterClient(
         val routePlan = obj["routePlan"]?.let { el ->
             json.decodeFromJsonElement<List<RoutePlanStep>>(el)
         }.orEmpty()
+
+        val endpoint = "/swap/v1/quote"
+        requireSame(endpoint, "inputMint", request.inputMint.trim(), inputMint)
+        requireSame(endpoint, "outputMint", request.outputMint.trim(), outputMint)
+        requireSame(endpoint, "swapMode", request.swapMode.apiValue, swapMode)
+        requireSame(endpoint, "slippageBps", request.slippageBps.toString(), slippageBps.toString())
+        if (request.swapMode == SwapMode.EXACT_IN) {
+            requireSameAmount(endpoint, "inAmount", request.amount, inAmount)
+        } else {
+            requireSameAmount(endpoint, "outAmount", request.amount, outAmount)
+        }
 
         return SwapQuoteResponse(
             inputMint = inputMint,
@@ -278,6 +302,18 @@ class JupiterClient(
             ?: throw JupiterApiException("Missing required field '$key' in Jupiter $endpoint response")
     }
 
+    private fun requireSame(endpoint: String, field: String, requested: String, received: String) {
+        if (requested != received) {
+            throw JupiterApiException("Jupiter $endpoint returned $field=$received but $requested was requested")
+        }
+    }
+
+    private fun requireSameAmount(endpoint: String, field: String, requested: String, received: String) {
+        if (requested.trim().toBigIntegerOrNull() != received.trim().toBigIntegerOrNull()) {
+            throw JupiterApiException("Jupiter $endpoint returned $field=$received but $requested was requested")
+        }
+    }
+
     override fun close() {
         if (transport is Closeable) {
             transport.close()
@@ -285,11 +321,15 @@ class JupiterClient(
     }
 
     companion object {
-        /** Creates a client targeting Jupiter's free Lite tier (`https://lite-api.jup.ag`). */
-        fun lite(transport: JupiterHttpTransport = KtorJupiterHttpTransport()): JupiterClient =
-            JupiterClient(baseUrl = JupiterConstants.LITE_BASE_URL, apiKey = null, transport = transport)
+        /** Creates a client without an API key: free, with a low rate limit. */
+        fun keyless(transport: JupiterHttpTransport = KtorJupiterHttpTransport()): JupiterClient =
+            JupiterClient(baseUrl = JupiterConstants.API_BASE_URL, apiKey = null, transport = transport)
 
-        /** Creates a client targeting Jupiter's Pro API (`https://api.jup.ag`) with an `x-api-key`. */
+        /** Now the same as [keyless]: Jupiter is retiring `lite-api.jup.ag`. */
+        @Deprecated("Jupiter is retiring lite-api.jup.ag", ReplaceWith("JupiterClient.keyless(transport)"))
+        fun lite(transport: JupiterHttpTransport = KtorJupiterHttpTransport()): JupiterClient = keyless(transport)
+
+        /** Creates a client using an `x-api-key` from the Jupiter Developer Platform. */
         fun pro(apiKey: String, transport: JupiterHttpTransport = KtorJupiterHttpTransport()): JupiterClient {
             require(apiKey.isNotBlank()) { "apiKey must not be blank for Jupiter Pro API" }
             return JupiterClient(baseUrl = JupiterConstants.PRO_BASE_URL, apiKey = apiKey, transport = transport)
